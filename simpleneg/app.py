@@ -3336,6 +3336,11 @@ class MainWindow(QMainWindow):
         self._show_before = False
         self._show_original = False               # the scan before conversion (Original / its key)
         self._adjusting: str | None = None        # Settings field changed by ↑ / ↓ while its key is held
+        # ...and by moving the mouse up / down. Polled: Qt sends no mouse moves without a button
+        # pressed unless every widget under the pointer tracks the mouse.
+        self._mouse_adjust_timer = QTimer(self, interval=15)
+        self._mouse_adjust_timer.timeout.connect(self._mouse_adjust)
+        self._mouse_adjust_y = 0
         self._rendered_angle = 0.0                # fine rotation of the picture on screen
         self._request_geom: dict = {}             # render id -> (turns, mirror) it was asked with
         self._prefetched: set = set()             # frames whose viewer decode is prepared for a quick switch
@@ -3549,8 +3554,7 @@ class MainWindow(QMainWindow):
             self._set_adjusting(None)
         if t not in (QEvent.KeyPress, QEvent.KeyRelease, QEvent.ShortcutOverride):
             return super().eventFilter(obj, e)
-        if (self.main_stack.currentIndex() != 0 or QApplication.activeWindow() is not self or self._typing()
-                or self.preview.crop_mode or self.preview.heal_mode or self.preview.area_mode):
+        if self._keys_ignored():
             return super().eventFilter(obj, e)
 
         if self._adjusting and e.key() in (Qt.Key_Up, Qt.Key_Down):
@@ -3577,6 +3581,11 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Before: the automatic conversion" if down else "", 0 if down else 1)
         return True
 
+    def _keys_ignored(self) -> bool:
+        """The editing keys are off: another tab, a dialog or text field has them, or a crop / heal tool is on."""
+        return (self.main_stack.currentIndex() != 0 or QApplication.activeWindow() is not self or self._typing()
+                or self.preview.crop_mode or self.preview.heal_mode or self.preview.area_mode)
+
     def _set_adjusting(self, field_: str | None):
         if field_ == self._adjusting:
             return
@@ -3586,9 +3595,28 @@ class MainWindow(QMainWindow):
         if field_:
             self.steppers[field_].set_active(True)
             up, down = self.ADJUST_HINTS[field_]
-            self.statusBar().showMessage(f"{field_.capitalize()}:  ↑ {up}   ↓ {down}   (Shift: bigger steps)")
+            self.statusBar().showMessage(f"{field_.capitalize()}:  ↑ {up}   ↓ {down}   or move the mouse"
+                                         "   (Shift: bigger steps)")
+            self._mouse_adjust_y = QCursor.pos().y()
+            self._mouse_adjust_timer.start()
         else:
+            self._mouse_adjust_timer.stop()
             self.statusBar().clearMessage()
+
+    MOUSE_ADJUST_PX = 8     # mouse travel for one step while an adjust key is held
+
+    def _mouse_adjust(self):
+        """Hold an adjust key and move the mouse: up is the same as ↑, down as ↓."""
+        if self._adjusting and self._keys_ignored():
+            self._set_adjusting(None)          # where ↑ / ↓ do nothing, and the key's release would be missed
+        if not self._adjusting:
+            self._mouse_adjust_timer.stop()
+            return
+        steps = int((self._mouse_adjust_y - QCursor.pos().y()) / self.MOUSE_ADJUST_PX)   # towards zero
+        if steps:
+            self._mouse_adjust_y -= steps * self.MOUSE_ADJUST_PX     # keep the rest for the next step
+            big = QApplication.keyboardModifiers() & Qt.ShiftModifier
+            self.nudge(self._adjusting, steps * (4 if big else 1))
 
     def nudge(self, field_: str, steps: int):
         if not self.current or self._typing():

@@ -92,6 +92,74 @@ class TypingTest(AppTestCase):
         self.assertGreater(win.current.settings.density, d)
 
 
+class MouseAdjustTest(AppTestCase):
+    """Hold an adjust key (Q W E / A S D) and move the mouse up or down: the same as ↑ / ↓."""
+
+    def setUp(self):
+        self.y = 500
+        test = self
+
+        class FakeCursor:                    # the offscreen platform has no pointer to move
+            @staticmethod
+            def pos():
+                return QPoint(300, test.y)
+        self._cursor = app.QCursor
+        app.QCursor = FakeCursor
+
+    def tearDown(self):
+        app.QCursor = self._cursor
+        super().tearDown()
+
+    def move(self, dy):
+        self.y += dy
+        pump(0.1)                            # the window polls the pointer while the key is held
+
+    def test_moving_the_mouse_steps_the_held_correction(self):
+        win = self.open_frame()
+        win.preview.setFocus()
+        fader = win.steppers["contrast"]
+        start = fader.steps()
+        QTest.keyPress(win.preview, Qt.Key_W)
+        self.move(-3 * app.MainWindow.MOUSE_ADJUST_PX)                   # up: more contrast
+        self.assertEqual(fader.steps(), start + 3)
+        self.move(app.MainWindow.MOUSE_ADJUST_PX - 1)                    # less than a step: nothing yet
+        self.assertEqual(fader.steps(), start + 3)
+        self.move(1 + 4 * app.MainWindow.MOUSE_ADJUST_PX)                # down: less contrast
+        self.assertEqual(fader.steps(), start - 2)
+        QTest.keyRelease(win.preview, Qt.Key_W)
+        self.move(-10 * app.MainWindow.MOUSE_ADJUST_PX)                  # key let go: the mouse is just a mouse
+        self.assertEqual(fader.steps(), start - 2)
+        self.assertEqual(win.steppers["density"].steps(), 0, "another correction moved")
+        idle(win)
+        self.assertEqual(win.current.settings.contrast, fader.value())
+
+    def test_a_tool_that_takes_the_keys_ends_it(self):
+        # Hold W, then crop: ↑ / ↓ do nothing there and W's release is missed, so the mouse stops too
+        win = self.open_frame()
+        win.preview.setFocus()
+        fader = win.steppers["contrast"]
+        start = fader.steps()
+        QTest.keyPress(win.preview, Qt.Key_W)
+        QTest.keyClick(win.preview, Qt.Key_X)                            # crop
+        self.assertTrue(win.preview.crop_mode)
+        self.move(-3 * app.MainWindow.MOUSE_ADJUST_PX)
+        self.assertEqual(fader.steps(), start, "the mouse adjusted while cropping")
+        QTest.keyRelease(win.preview, Qt.Key_W)
+        win.toggle_crop(apply=False)
+        win.preview.setFocus()
+        self.move(-3 * app.MainWindow.MOUSE_ADJUST_PX)
+        self.assertEqual(fader.steps(), start, "the mouse still adjusted after W was let go")
+        self.assertIsNone(win._adjusting)
+
+    def test_mouse_alone_changes_nothing(self):
+        win = self.open_frame()
+        before = win.current.settings.copy()
+        self.move(-20 * app.MainWindow.MOUSE_ADJUST_PX)
+        idle(win)
+        for f in ("density", "contrast", "saturation", "cyan", "magenta", "yellow"):
+            self.assertEqual(getattr(win.current.settings, f), getattr(before, f), f"the mouse moved {f}")
+
+
 class CropTest(AppTestCase):
     def auto_cropped(self, **kw):
         win = self.open_frame(**kw)
