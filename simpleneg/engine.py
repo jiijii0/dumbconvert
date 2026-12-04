@@ -1341,26 +1341,74 @@ def view_from_raw(grid: np.ndarray, x: float, y: float) -> tuple[float, float]:
     return CoordinateMapping.map_raw_to_viewport(x, y, grid)
 
 
+def _as_shot_white_balance(path: Path) -> tuple | None:
+    """A camera RAW's as-shot white balance (R, 1, B over green), or None. A DNG's comes from its
+    AsShotNeutral tag, read from the header alone: opening one with libraw reads the whole file,
+    hundreds of megabytes for a pixel-shift DNG. Libraw's multipliers for a DNG are that tag's
+    inverse, so both give the same ratios."""
+    if path.suffix.lower() == ".dng":
+        try:
+            import tifffile
+            from negpy.infrastructure.loaders.rawpy_loader import _tag_floats   # rationals come as pairs
+            with tifffile.TiffFile(str(path)) as tif:
+                neutral = _tag_floats(tif.pages[0].tags.get("AsShotNeutral"))
+            if len(neutral) >= 3 and min(neutral[:3]) > 0:
+                return (neutral[1] / neutral[0], 1.0, neutral[1] / neutral[2])
+        except Exception:
+            pass                                  # not a tag we can read: libraw decides below
+    import rawpy
+    try:
+        with rawpy.imread(str(path)) as raw:
+            wb = [float(v) for v in raw.camera_whitebalance[:3]]
+    except Exception:
+        return None
+    if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
+        return (wb[0] / wb[1], 1.0, wb[2] / wb[1])
+    return None
+
+
 def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
     """One white balance for a roll's camera RAWs: the median of their as-shot ones (R, 1, B over
     green). None when the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
-    `progress(done, total)` is called as it goes, with the files read so far."""
-    import rawpy
+    `progress(done, total)` is called as it goes, with the files read so far. Files are read
+    several at a time, on the threads that measure the roll."""
+    from concurrent.futures import as_completed
+    if progress:
+        progress(0, len(paths))
+    jobs = [_measure_pool().submit(_as_shot_white_balance, Path(p)) for p in paths]
     found = []
-    for i, p in enumerate(paths):
-        if progress:
-            progress(i, len(paths))
-        try:
-            with rawpy.imread(str(p)) as raw:
-                wb = [float(v) for v in raw.camera_whitebalance[:3]]
-        except Exception:
-            continue
-        if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
-            found.append((wb[0] / wb[1], 1.0, wb[2] / wb[1]))
+    try:
+        for done, job in enumerate(as_completed(jobs), 1):
+            if job.result() is not None:
+                found.append(job.result())
+            if progress:
+                progress(done, len(paths))
+    except BaseException:
+        for job in jobs:
+            job.cancel()
+        raise
     if not found:
         return None
     m = np.median(np.array(found), axis=0)
     return (round(float(m[0]), 4), 1.0, round(float(m[2]), 4))
+
+
+_measure_pool_lock = threading.Lock()
+_measure_pool_ = None
+
+
+def _measure_pool():
+    """Threads that measure a roll's frames side by side. Kept for the app's life, so each keeps its
+    NegPy engine (engine._processor) instead of leaving one behind per analysis. One per 4 GB of memory,
+    at most 8 and no more than the cores: a frame being measured holds its whole scan."""
+    global _measure_pool_
+    with _measure_pool_lock:
+        if _measure_pool_ is None:
+            from concurrent.futures import ThreadPoolExecutor
+            import os
+            threads = max(1, min(os.cpu_count() or 4, 8, int(_ram_bytes() // (4 * 2.0**30))))
+            _measure_pool_ = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="roll-measure")
+        return _measure_pool_
 
 
 def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[tuple, tuple, tuple, list[bool], tuple | None]:
@@ -1368,19 +1416,34 @@ def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[tu
 
     Returns (floors, ceils, dye slope, outliers, grey axis). Outliers (a sunset, a red wall, a
     frame scanned differently) are left out of the baseline and keep their own measurement.
-    `progress(done, total)` is called as it goes, with the frames measured so far.
+    `progress(done, total)` is called as it goes, with the frames measured so far; an exception it
+    raises stops the analysis (the frames not started yet are not measured).
+    Frames are measured several at a time (decoding a scan is most of the work, and it runs
+    outside Python's lock); the results keep the roll's order.
     """
+    from concurrent.futures import as_completed
+
     from negpy.features.exposure.normalization import pool_dye_slopes, pool_neutral_axis
     from negpy.features.process.models import neutral_axis_tuple
 
-    floors, ceils, axes = [], [], []
-    for i, (path, st) in enumerate(frames):
-        if progress:
-            progress(i, len(frames))
-        f, c, a = frame_bounds(path, st)
-        floors.append(f)
-        ceils.append(c)
-        axes.append(a if st.mode == "color" else None)
+    n = len(frames)
+    if progress:
+        progress(0, n)
+    pool = _measure_pool()
+    jobs = {pool.submit(frame_bounds, path, st): i for i, (path, st) in enumerate(frames)}
+    measured: list = [None] * n
+    try:
+        for done, job in enumerate(as_completed(jobs), 1):
+            measured[jobs[job]] = job.result()
+            if progress:
+                progress(done, n)
+    except BaseException:
+        for job in jobs:
+            job.cancel()
+        raise
+    floors = [f for f, _c, _a in measured]
+    ceils = [c for _f, c, _a in measured]
+    axes = [a if st.mode == "color" else None for (_f, _c, a), (_p, st) in zip(measured, frames)]
     pooled, slope, outliers = pool_dye_slopes(np.array(floors), np.array(ceils))
     axis = pool_neutral_axis(axes, outliers)
     return (tuple(pooled.floors), tuple(pooled.ceils), slope, [bool(o) for o in outliers],

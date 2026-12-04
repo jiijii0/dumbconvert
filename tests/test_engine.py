@@ -174,6 +174,43 @@ class RollTest(unittest.TestCase):
         self.assertEqual(list(outliers), [False, False, True, False])
 
 
+    def test_frames_are_measured_side_by_side_in_roll_order(self):
+        import threading
+        import time
+        files = [negative(TMP / "roll-par" / f"f{i}.tif", size=(300, 450), exposure=0.7 + 0.1 * i, dust=False) for i in range(6)]
+        frames = [(f, engine.Settings()) for f in files]
+        serial = [engine.frame_bounds(f, st) for f, st in frames]
+        real, threads, seen = engine.frame_bounds, set(), []
+
+        def slow(path, st):                       # long enough that frames overlap if they run together
+            threads.add(threading.get_ident())
+            time.sleep(0.2)
+            return real(path, st)
+        engine.frame_bounds = slow
+        try:
+            floors, ceils, *_ = engine.analyze_roll(frames, progress=lambda i, n: seen.append(i))
+        finally:
+            engine.frame_bounds = real
+        if engine._measure_pool()._max_workers > 1:
+            self.assertGreater(len(threads), 1, "the frames were measured one at a time")
+        self.assertEqual(seen, list(range(7)), "progress must count every frame, 0 to 6")
+        from negpy.features.exposure.normalization import pool_dye_slopes
+        pooled, _, _ = pool_dye_slopes(np.array([b[0] for b in serial]), np.array([b[1] for b in serial]))
+        np.testing.assert_allclose(floors, pooled.floors, atol=1e-6)
+        np.testing.assert_allclose(ceils, pooled.ceils, atol=1e-6)
+
+    def test_an_analysis_stops_when_its_progress_says_so(self):
+        files = [negative(TMP / "roll-stop" / f"f{i}.tif", size=(300, 450), dust=False) for i in range(12)]
+
+        class Stop(Exception):
+            pass
+
+        def progress(i, n):
+            if i >= 2:
+                raise Stop
+        with self.assertRaises(Stop):
+            engine.analyze_roll([(f, engine.Settings()) for f in files], progress=progress)
+
 class ThumbnailTest(unittest.TestCase):
     """Thumbnails keep the shrunk decode (NegPy keep_small): same picture, and still follow every edit."""
 
@@ -572,6 +609,20 @@ class RollColourTest(unittest.TestCase):
         self.assertEqual(cfg.process.decode_wb, (1.78, 1.0, 2.11))
         self.assertIsNone(engine.to_config(engine.Settings()).process.decode_wb)
         self.assertIsNone(engine.roll_white_balance([test_file(dust=False)]), "a TIFF scan has no camera white balance")
+
+    def test_a_dngs_white_balance_comes_from_its_header(self):
+        # AsShotNeutral is a RATIONAL tag: tifffile hands it over as numerator, denominator pairs.
+        # The as-shot balance is its inverse, over green: libraw's camera multipliers for a DNG.
+        import tifffile
+        dng = TMP / "wb" / "pixel-shift.dng"
+        dng.parent.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(dng, np.zeros((8, 8, 3), np.uint16), photometric="rgb",
+                         extratags=[(50728, 5, 3, (438300, 1000000, 1000000, 1000000, 870300, 1000000), True)])
+        r, g, b = engine._as_shot_white_balance(dng)
+        self.assertAlmostEqual(r, 1 / 0.4383, places=4)
+        self.assertEqual(g, 1.0)
+        self.assertAlmostEqual(b, 1 / 0.8703, places=4)
+        self.assertEqual(engine.roll_white_balance([dng, dng]), (round(1 / 0.4383, 4), 1.0, round(1 / 0.8703, 4)))
 
 
 class RefineTest(unittest.TestCase):
