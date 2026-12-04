@@ -50,7 +50,7 @@ def flash(widget: QWidget, ms: int = 900):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
     set_(True)
-    QTimer.singleShot(ms, lambda: set_(False))
+    QTimer.singleShot(ms, widget, lambda: set_(False))   # dropped if the field is gone by then
 
 
 def _icon(draw) -> QIcon:
@@ -532,7 +532,7 @@ class ExifPanel(QWidget):
         play.addLayout(top)
         play.addWidget(note)
         lay.addWidget(p)
-        self._note_timer = QTimer(singleShot=True, interval=2500)
+        self._note_timer = QTimer(self, singleShot=True, interval=2500)   # goes with the panel
         self._note_timer.timeout.connect(lambda: self.saved_note.setText(""))
 
         grids: dict[str, QGridLayout] = {}

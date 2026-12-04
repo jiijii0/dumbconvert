@@ -1688,6 +1688,25 @@ class LightSettingTest(AppTestCase):
         self.assertTrue(all(p.settings.light == "white" for p in win.photos))
 
 
+class SavedFeedbackTest(unittest.TestCase):
+    """The metadata tab's "saved" feedback (a field lit up, a note) ends quietly when the window
+    closes first: its timers go with the widgets they change."""
+
+    def test_closing_while_a_saved_field_is_lit(self):
+        errors = []
+        hook = sys.excepthook
+        sys.excepthook = lambda *exc: errors.append(exc[1])
+        try:
+            win = window()
+            panel = win.exif_panel
+            panel.saved(list(panel.widgets)[:2], 1)
+            close(win)
+            pump(3.0)                             # past the flash and the note's timeout
+        finally:
+            sys.excepthook = hook
+        self.assertEqual([str(e) for e in errors], [])
+
+
 class LogTest(unittest.TestCase):
     def test_errors_go_to_a_log_without_console(self):
         # Windows runs the app with pythonw: no console, so errors go to a log file
