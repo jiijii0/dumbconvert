@@ -409,8 +409,10 @@ def _meter(path: Path, st: Settings, uncropped: bool = False, long_edge: int | N
     # A sized render decodes fast (half-size raw); a full-size one (zoom, export) decodes fully
     src, _, _ = ip._load_source_f32(str(path), cfg, fast_decode=long_edge is not None)
     small = np.ascontiguousarray(_downsample_to_long_edge(src, long_edge or 0))
+    # skip_flatfield: _load_source_f32 already applied the flat field (as NegPy's own renders say);
+    # without it the meter, the roll analysis and Auto crop read a scan corrected twice
     _, metrics = ip.run_pipeline(small, cfg, source_hash(path) + "|meter", max(small.shape[:2]),
-                                 prefer_gpu=False, readback_metrics=True)
+                                 prefer_gpu=False, readback_metrics=True, skip_flatfield=True)
     keep = {k: metrics.get(k) for k in ("norm_density_range", "textural_range", "shadow_point",
                                         "highlight_point", "metered_anchor")}
     with _meters_lock:
@@ -494,7 +496,8 @@ def flat_profile_id(st: Settings) -> str:
 
 
 def load_linear(path: Path) -> np.ndarray:
-    """Decode a flat-field photo to linear RGB float32 (0..1), oriented like the scans."""
+    """Decode a flat-field photo to linear RGB float32 (0..1) in sensor layout: as its pixels are
+    stored, its EXIF orientation not applied. NegPy turns the gain map like each scan's orientation."""
     ext = path.suffix.lower()
     if ext in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
         import tifffile
@@ -513,7 +516,7 @@ def load_linear(path: Path) -> np.ndarray:
 
     with rawpy.imread(str(path)) as raw:
         rgb = raw.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16,
-                              use_camera_wb=False, user_wb=[1, 1, 1, 1], half_size=True)
+                              use_camera_wb=False, user_wb=[1, 1, 1, 1], half_size=True, user_flip=0)
     return rgb.astype(np.float32) / 65535.0
 
 
@@ -527,8 +530,9 @@ def _gain_provider(profile_id: str):
             else:
                 return None
         gain = _flat_gains[profile_id]
-    # sensor_layout=False: the map is already oriented like the decoded scan
-    return flatfield.GainEntry(gain, flatfield.gain_token(gain), False)
+    # sensor_layout=True: NegPy flips and turns the map like each scan's EXIF orientation before
+    # applying it, so it lines up with mirrored (emulsion side) and portrait frames too
+    return flatfield.GainEntry(gain, flatfield.gain_token(gain), True)
 
 
 flatfield.set_gain_provider(_gain_provider)
@@ -1285,7 +1289,7 @@ def frame_bounds(path: Path, st: Settings) -> tuple[tuple, tuple, tuple | None]:
     src = np.ascontiguousarray(src[::step, ::step])
     ip.release_source_cache()
     _, metrics = ip.run_pipeline(src, cfg, source_hash(path) + "|roll-meter", max(src.shape[:2]),
-                                 prefer_gpu=False, readback_metrics=True)
+                                 prefer_gpu=False, readback_metrics=True, skip_flatfield=True)
     b = metrics["log_bounds"]
     return tuple(b.floors), tuple(b.ceils), metrics.get("neutral_axis_refs")
 
@@ -1308,7 +1312,7 @@ def find_auto_crop(path: Path, st: Settings, long_edge: int = 1600) -> tuple[tup
     step = max(1, int(np.ceil(max(src.shape[:2]) / long_edge)))
     src = np.ascontiguousarray(src[::step, ::step])
     _, metrics = ip.run_pipeline(src, cfg, source_hash(path) + "|autocrop", max(src.shape[:2]),
-                                 prefer_gpu=False, readback_metrics=True)
+                                 prefer_gpu=False, readback_metrics=True, skip_flatfield=True)
     found = metrics.get("autocrop_resolved")
     if found is None or found.rect is None:
         return None
@@ -1325,7 +1329,8 @@ def uv_grid(path: Path, st: Settings, long_edge: int = 900) -> np.ndarray:
     step = max(1, int(np.ceil(max(src.shape[:2]) / long_edge)))
     src = np.ascontiguousarray(src[::step, ::step])
     _, metrics = ip.run_pipeline(src, cfg, source_hash(path) + "|uv", max(src.shape[:2]),
-                                 prefer_gpu=False, readback_metrics=True, wants_uv_grid=True)
+                                 prefer_gpu=False, readback_metrics=True, wants_uv_grid=True,
+                                 skip_flatfield=True)
     return metrics["uv_grid"]
 
 

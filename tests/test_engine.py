@@ -3,9 +3,10 @@
 import unittest
 
 import numpy as np
+import tifffile
 from PIL import Image
 
-from support import DUST, TMP, engine, negative, test_file
+from support import DUST, TMP, engine, flat_photo, light_falloff, negative, test_file
 
 
 def render(path, st, size=1200, **kw):
@@ -594,6 +595,43 @@ class RefineTest(unittest.TestCase):
 
     def test_bw(self):
         self._check(True, self.SLIDERS)
+
+
+class FlatFieldTest(unittest.TestCase):
+    """The flat field (a roll's lens correction) lines up with every scan, and is applied once."""
+
+    def test_the_flat_lines_up_with_flipped_and_turned_scans(self):
+        # Pixel-shift DNGs come flipped for the emulsion side, portrait frames turned as well (EXIF
+        # orientation 2, 5, 7), while the flat-field photo is upright. The bare light panel itself,
+        # tagged with each orientation and corrected, must come out even.
+        from negpy.features.flatfield import logic as flatfield
+        flat = flat_photo(TMP / "flat" / "flat.tif")
+        ip = engine._processor()
+        for o in range(1, 9):
+            with self.subTest(orientation=o):
+                scan = flat_photo(TMP / "flat" / f"panel-{o}.tif", orientation=o)
+                src, _, _ = ip._load_source_f32(str(scan), engine.to_config(engine.Settings(flat_field=str(flat))),
+                                                fast_decode=True)
+                ip.release_source_cache()
+                self.assertEqual(src.shape[0] > src.shape[1], o >= 5, "the scan was not turned by its tag")
+                even = flatfield.evenness(src)
+                self.assertLess(even.spread, 0.03, f"the light is still uneven: {even.low:+.3f}..{even.high:+.3f}")
+
+    def test_the_roll_is_measured_on_a_scan_corrected_once(self):
+        # Measuring the frame for the roll ran the flat field a second time: the corners came out as
+        # wrong as with no correction at all
+        clean = negative(TMP / "flat" / "neg.tif", dust=False)
+        scan = tifffile.imread(clean).astype(np.float64) / 65535
+        scan *= light_falloff(*scan.shape[:2])[..., None]
+        tifffile.imwrite(TMP / "flat" / "vignetted.tif", (scan * 65535).astype(np.uint16), photometric="rgb")
+        flat = flat_photo(TMP / "flat" / "flat.tif")
+
+        def span(path, st):
+            floors, ceils, _ = engine.frame_bounds(path, st)
+            return np.array(ceils) - np.array(floors)
+        want = span(clean, engine.Settings())
+        got = span(TMP / "flat" / "vignetted.tif", engine.Settings(flat_field=str(flat)))
+        self.assertLess(np.abs(got - want).max(), 0.02, f"density range {got.round(3)}, without the vignetting {want.round(3)}")
 
 
 if __name__ == "__main__":

@@ -113,6 +113,24 @@ def negative(path: Path, size=(1200, 1800), portrait=False, exposure=1.0, dust=T
     return path
 
 
+def light_falloff(h: int, w: int) -> np.ndarray:
+    """Uneven light, like a lens's vignetting on a light panel: darker to the right and the bottom.
+    Not symmetric, so a flat field applied flipped or turned shows."""
+    y, x = np.mgrid[0:h, 0:w] / np.array([h, w])[:, None, None]
+    return (1 - 0.35 * x) * (1 - 0.25 * y ** 2)
+
+
+def flat_photo(path: Path, size=(1200, 1800), orientation: int = 1) -> Path:
+    """A flat-field photo (the bare light panel under `light_falloff`), stored in sensor layout and
+    tagged with an EXIF `orientation`, as a camera writes a scan it shows flipped or turned."""
+    h, w = size
+    img = np.repeat(light_falloff(h, w)[..., None], 3, -1) * 0.8
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(path, (img * 65535).astype(np.uint16), photometric="rgb",
+                     extratags=[(274, "H", 1, orientation, True)])
+    return path
+
+
 def test_file(name: str = "frame", **kwargs) -> Path:
     """A test negative, made once per test run."""
     key = (name, tuple(sorted(kwargs.items())))
