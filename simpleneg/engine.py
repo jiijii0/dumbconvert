@@ -1007,6 +1007,23 @@ def _ram_bytes() -> float:
         return 8 * 2.0**30
 
 
+# Each background thread (thumbnails, roll analysis, auto tools) keeps its own NegPy engine with
+# decoded scans for the app's whole life, so the thread count is also a memory cost. Qt's global
+# pool starts one thread per logical CPU. Past four threads thumbnails come no faster (much of a
+# render holds Python's lock), and the viewer's render waits longer behind them. A thread per 4 GB
+# of memory, at most 4.
+MAX_BACKGROUND_THREADS = 4
+BYTES_PER_BACKGROUND_THREAD = 4 * 2.0**30
+
+
+def background_threads(cpus: int | None = None, ram: float | None = None) -> int:
+    """How many threads the background pool may run: by CPUs and memory, at least 2."""
+    import os
+    cpus = cpus or os.cpu_count() or 4
+    ram = _ram_bytes() if ram is None else ram
+    return max(2, min(cpus, MAX_BACKGROUND_THREADS, int(ram // BYTES_PER_BACKGROUND_THREAD)))
+
+
 class _MemoryBudget:
     def __init__(self, total: float):
         self.total, self.used, self.cond = total, 0.0, threading.Condition()

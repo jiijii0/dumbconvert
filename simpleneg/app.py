@@ -3267,6 +3267,7 @@ class MainWindow(QMainWindow):
         # Threads are kept for the app's lifetime: each owns a NegPy engine (engine._processor),
         # and a thread that expired and came back would leave its old engine behind.
         self.pool.setExpiryTimeout(-1)
+        self.pool.setMaxThreadCount(engine.background_threads())   # each thread's engine costs memory
         self.preview_pool.setExpiryTimeout(-1)
         # Exports run on their own few threads, never on the ones the thumbnails use. How many
         # really render at once is decided by memory (engine._export_memory): big scans take turns.

@@ -188,6 +188,25 @@ class ThumbnailTest(unittest.TestCase):
         self.assertLess(darker.mean(), first.mean() - 3, "the thumbnail did not follow the edit")
 
 
+class BackgroundThreadsTest(unittest.TestCase):
+    """Each background thread keeps an engine with decoded scans: big CPUs must not mean huge memory."""
+
+    def test_threads_follow_cpus_and_memory(self):
+        gb = 2.0**30
+        self.assertEqual(engine.background_threads(cpus=32, ram=64 * gb), 4)    # many cores: capped
+        self.assertEqual(engine.background_threads(cpus=32, ram=12 * gb), 3)    # by memory
+        self.assertEqual(engine.background_threads(cpus=3, ram=64 * gb), 3)     # by cores
+        self.assertEqual(engine.background_threads(cpus=16, ram=4 * gb), 2)     # never fewer than 2
+
+    def test_the_window_uses_it(self):
+        from support import close, window
+        win = window()
+        try:
+            self.assertEqual(win.pool.maxThreadCount(), engine.background_threads())
+        finally:
+            close(win)
+
+
 class BorderTest(unittest.TestCase):
     """Export with a white border: exactly that many pixels, white, around the picture."""
 
