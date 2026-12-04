@@ -3562,7 +3562,10 @@ class MainWindow(QMainWindow):
             return True
 
         action = keys.ACTION_BY_ID.get(self.bindings.get(keys.key_name(e.key()), ""))
-        if not action or not action.hold or e.modifiers() & ~Qt.ShiftModifier:
+        # Shift alone keeps a held key (bigger steps); with Ctrl, Alt or Cmd it is a shortcut (Ctrl+S, Ctrl+E,
+        # Ctrl+A). Not `modifiers & ~Shift`: PySide6 computes ~ within the flags set, and Ctrl & ~Shift
+        # came out empty, so the held keys swallowed every Ctrl shortcut on their letter.
+        if not action or not action.hold or e.modifiers() not in (Qt.NoModifier, Qt.ShiftModifier):
             return super().eventFilter(obj, e)
         if t == QEvent.ShortcutOverride:
             e.accept()

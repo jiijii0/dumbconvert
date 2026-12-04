@@ -91,6 +91,17 @@ class TypingTest(AppTestCase):
         idle(win)
         self.assertGreater(win.current.settings.density, d)
 
+    def test_ctrl_shortcuts_on_an_adjust_key_letter(self):
+        # A (cyan), S (magenta) and E (saturation) are held to adjust; with Ctrl they are shortcuts:
+        # Ctrl+A selects every frame (Ctrl+S saves and Ctrl+E exports the same way)
+        win = self.open_roll()
+        win.preview.setFocus()
+        win.grid.clearSelection()
+        QTest.keyClick(win.preview, Qt.Key_A, Qt.ControlModifier)
+        pump()
+        self.assertEqual(len(win.grid.selectedItems()), win.grid.count(), "Ctrl+A did not select the frames")
+        self.assertIsNone(win._adjusting, "Ctrl+A started adjusting cyan")
+
 
 class CropTest(AppTestCase):
     def auto_cropped(self, **kw):
