@@ -1,4 +1,6 @@
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 import negpy_core
@@ -261,6 +263,28 @@ def apply_hsl(img: ImageBuffer, hue: tuple, saturation: tuple, luminance: tuple)
     if not (hue_a.any() or sat_a.any() or lum_a.any()):
         return img
     rgb = np.asarray(img, dtype=np.float32)
+    h = rgb.shape[0]
+    n = min(_HSL_STRIPS, os.cpu_count() or 1, h, rgb.size // (3 * _HSL_STRIP_PIXELS))
+    if n <= 1:
+        return _hsl_rows(rgb, hue_a, sat_a, lum_a)
+    out = np.empty_like(rgb)
+
+    def run(i: int) -> None:
+        a, b = i * h // n, (i + 1) * h // n
+        out[a:b] = _hsl_rows(rgb[a:b], hue_a, sat_a, lum_a)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        list(ex.map(run, range(n)))
+    return out
+
+
+# Below this many pixels a strip is not worth a thread. Every pixel is independent, so strips give the same bits.
+# Each strip calls BLAS for its colour matrices: OpenBLAS builds take a limited number of calling threads.
+_HSL_STRIP_PIXELS = 1 << 20
+_HSL_STRIPS = 8
+
+
+def _hsl_rows(rgb: np.ndarray, hue_a: np.ndarray, sat_a: np.ndarray, lum_a: np.ndarray) -> np.ndarray:
     lms = np.cbrt(np.maximum(rgb @ _RGB_TO_LMS.T.astype(np.float32), 0.0))
     lab = lms @ _LMS_TO_LAB.T.astype(np.float32)
     L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
