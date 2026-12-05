@@ -717,6 +717,63 @@ def preview_full(path: Path, st: Settings) -> np.ndarray:
     return _display_render(path, to_config(st, path=path), 1_000_000, False, True)
 
 
+def _piexif_value(v, typ: int):
+    """A tag's value from tifffile as piexif gives it, by the tag's TIFF type."""
+    if isinstance(v, str):
+        v = v.encode("utf-8", errors="replace")
+    if typ in (2, 7):                                    # ASCII, UNDEFINED: bytes
+        return bytes(v) if isinstance(v, (tuple, list)) else v
+    if typ in (1, 6) and isinstance(v, bytes):           # BYTE: one int per byte
+        v = tuple(v)
+    if typ in (5, 10):                                   # RATIONAL: (numerator, denominator) pairs
+        flat = tuple(v) if isinstance(v, (tuple, list)) else (v,)
+        v = tuple(zip(flat[::2], flat[1::2]))
+        return v[0] if len(v) == 1 else v
+    if isinstance(v, (tuple, list)):
+        v = tuple(int(x) if isinstance(x, int) else x for x in v)
+        return v[0] if len(v) == 1 else v
+    return int(v) if isinstance(v, int) else v           # tifffile's enums are ints to piexif
+
+
+def _tiff_exif(path: Path) -> dict | None:
+    """A TIFF or DNG's EXIF from its header (tifffile), laid out as piexif's ("0th" and "Exif"
+    IFDs) but without the Exif IFD's offset and values over 64 KB. None for any other file. piexif
+    reads every value: a DNG's DNGPrivateData (tens of MB) becomes a tuple of one int per byte."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(4) not in (b"II*\x00", b"MM\x00*"):
+                return None
+        import piexif
+        import tifffile
+
+        out = {"0th": {}, "Exif": {}}
+        with tifffile.TiffFile(str(path)) as tif:
+            tags = tif.pages[0].tags
+            for t in tags.values():
+                if t.code != 34665 and t.valuebytecount <= 1 << 16:
+                    out["0th"][t.code] = _piexif_value(t.value, int(t.dtype))     # piexif goes by the file's type
+            ifd = tags.get(34665)
+            names = ifd.value if ifd is not None and isinstance(ifd.value, dict) else {}
+        by_name = {d["name"]: c for c, d in piexif.TAGS["Exif"].items()}
+        for name, v in names.items():
+            code = int(name) if str(name).isdigit() else by_name.get(name, tifffile.TIFF.TAGS.get(name))
+            known = piexif.TAGS["Exif"].get(code) if isinstance(code, int) else None
+            if known is not None and not (isinstance(v, (bytes, tuple, str)) and len(v) > 1 << 16):
+                out["Exif"][code] = _piexif_value(v, known["type"])
+        return out
+    except Exception:
+        return None
+
+
+def read_scan_exif(path: Path) -> dict:
+    """The scan's own EXIF as piexif lays it out ({} when there is none)."""
+    exif = _tiff_exif(path)
+    if exif is None:
+        from negpy.infrastructure.loaders.helpers import read_exif_from_file
+        exif = read_exif_from_file(str(path))
+    return exif or {}
+
+
 _exposures: dict = {}
 
 
@@ -728,9 +785,8 @@ def scan_exposure(path: Path) -> tuple[str, str, str]:
     shutter = aperture = iso = ""
     try:
         from negpy.features.metadata.exif_read import rational_to_float, rational_to_int
-        from negpy.infrastructure.loaders.helpers import read_exif_from_file
 
-        tags = (read_exif_from_file(str(path)) or {}).get("Exif", {}) or {}
+        tags = read_scan_exif(path).get("Exif", {}) or {}
         t = rational_to_float(tags.get(33434))                     # ExposureTime
         if t:
             shutter = f"1/{round(1 / t)}" if t < 0.5 else f"{t:g}s"
@@ -761,8 +817,7 @@ def scan_details(path: Path) -> dict:
     except OSError:
         pass
     try:
-        from negpy.infrastructure.loaders.helpers import read_exif_from_file
-        exif = read_exif_from_file(str(path)) or {}
+        exif = read_scan_exif(path)
         text = lambda v: (v.decode(errors="ignore") if isinstance(v, bytes) else str(v or "")).strip("\x00 ")  # noqa: E731
         make, model = text(exif.get("0th", {}).get(271)), text(exif.get("0th", {}).get(272))
         d["camera"] = model if make and model.lower().startswith(make.split()[0].lower()) else f"{make} {model}".strip()

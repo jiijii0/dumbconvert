@@ -596,5 +596,36 @@ class RefineTest(unittest.TestCase):
         self._check(True, self.SLIDERS)
 
 
+
+class ScanExifTest(unittest.TestCase):
+    """A DNG's own EXIF (camera, lens, exposure) is read from its header. piexif reads every tag,
+    and a DNG's DNGPrivateData of tens of MB froze the window for seconds per frame."""
+
+    def test_a_dngs_exif_comes_from_its_header(self):
+        from unittest import mock
+
+        import piexif
+        from PIL import TiffImagePlugin
+        from PIL.TiffImagePlugin import IFDRational
+
+        info = TiffImagePlugin.ImageFileDirectory_v2()
+        info[271], info[272] = "FUJIFILM", "X-T5"
+        info[34665] = {33434: IFDRational(1, 60), 33437: IFDRational(28, 10), 34855: 125, 42036: "XF35mmF1.4 R"}
+        info[50740] = b"\0" * 200_000                       # DNGPrivateData
+        path = TMP / "header-exif.dng"
+        Image.fromarray(np.zeros((8, 8, 3), np.uint8)).save(path, format="TIFF", tiffinfo=info)
+        with mock.patch("negpy.infrastructure.loaders.helpers.read_exif_from_file",
+                        side_effect=AssertionError("piexif read the whole file")):
+            engine._exposures.pop(path, None)
+            engine._details.pop(path, None)
+            self.assertEqual(engine.scan_exposure(path), ("1/60", "f/2.8", "ISO 125"))
+            d = engine.scan_details(path)
+            exif = engine.read_scan_exif(path)
+        self.assertEqual((d["camera"], d["lens"]), ("FUJIFILM X-T5", "XF35mmF1.4 R"))
+        full = piexif.load(str(path))                         # the same values as piexif's, but the big one
+        self.assertEqual(exif["Exif"], full["Exif"])
+        self.assertEqual(exif["0th"], {k: v for k, v in full["0th"].items() if k not in (34665, 50740)})
+
+
 if __name__ == "__main__":
     unittest.main()
