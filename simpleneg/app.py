@@ -6120,7 +6120,8 @@ class MainWindow(QMainWindow):
         frames = [self.current] + self.selected_others()      # the selected frames turn too
         for ph in frames:
             st = ph.settings
-            st.rotation = (st.rotation + quarter_turns) % 4
+            # NegPy turns before it flips, so a mirrored frame turns the stored way round to turn on screen as asked
+            st.rotation = (st.rotation + (-quarter_turns if st.mirror else quarter_turns)) % 4
             st.crop, st.analysis_rect, st.auto_rect = turn(st.crop), turn(st.analysis_rect), turn(st.auto_rect)
             if ph is not self.current:
                 self._pending_batch.add(ph)

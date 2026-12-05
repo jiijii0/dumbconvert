@@ -7,6 +7,7 @@ import sys
 import time
 import unittest
 
+import numpy as np
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QCompleter, QLabel
@@ -144,6 +145,25 @@ class CropTest(AppTestCase):
         win.mirror()
         idle(win)
         self.assertEqual(count, [])
+
+    def test_mirrored_frame_turns_the_way_of_the_button(self):
+        # "when mirroring, rotate turns images the wrong way"
+        win = self.open_frame()
+        win.mirror()
+        idle(win)
+        before = shown_picture(win)
+
+        def coarse(a):
+            """The picture as a small grid of means, so renders of slightly different size compare."""
+            h, w = a.shape[:2]
+            return np.array([[a[i * h // 8:(i + 1) * h // 8, j * w // 8:(j + 1) * w // 8].mean()
+                              for j in range(8)] for i in range(8)])
+        win.rotate(-1)                                       # Rotate right
+        idle(win)
+        after = coarse(shown_picture(win))
+        clockwise = np.abs(after - coarse(np.rot90(before, -1))).mean()
+        counter = np.abs(after - coarse(np.rot90(before, 1))).mean()
+        self.assertLess(clockwise, counter, "Rotate right turned a mirrored frame counter-clockwise")
 
     def test_refresh_searches_again(self):
         win, st = self.auto_cropped()
