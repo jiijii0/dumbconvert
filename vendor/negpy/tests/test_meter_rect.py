@@ -45,6 +45,30 @@ def test_a_frame_the_film_fills_has_no_meter_rect():
     assert resolve_meter_rect(_frame(False), GeometryConfig(), 1600.0) is None
 
 
+def _strip_frame(cover: float) -> np.ndarray:
+    """The film filling the frame, but for an opaque holder over the right tenth of it, down `cover` of its height."""
+    img = _frame(False)
+    h, w = img.shape[:2]
+    img[: int(cover * h), int(0.9 * w) :] = 3e-4
+    return img
+
+
+def test_an_unlit_strip_along_one_side_is_left_out_of_the_meters():
+    x1, y1, x2, y2 = resolve_meter_rect(_strip_frame(1.0), GeometryConfig(), 1600.0)
+    assert (x1, y1, y2) == (0.0, 0.0, 1.0)
+    assert 0.85 < x2 < 0.9
+
+
+def test_the_unlit_strip_is_found_on_the_framed_picture():
+    x1, y1, x2, y2 = resolve_meter_rect(_strip_frame(1.0), GeometryConfig(rotation=1), 1600.0)
+    assert (x1, x2) == (0.0, 1.0)
+    assert (y1 == 0.0 and 0.85 < y2 < 0.9) or (y2 == 1.0 and 0.1 < y1 < 0.15)
+
+
+def test_a_side_only_partly_unlit_is_metered():
+    assert resolve_meter_rect(_strip_frame(0.6), GeometryConfig(), 1600.0) is None
+
+
 def test_the_meter_key_follows_the_geometry_and_the_source_shape():
     g = GeometryConfig()
     assert meter_detection_key(g, (600, 900)) != meter_detection_key(replace(g, rotation=1), (600, 900))

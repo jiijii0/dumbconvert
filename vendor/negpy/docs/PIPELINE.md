@@ -21,7 +21,7 @@ These steps run in order, and each stage passes its buffer to the next. A helper
 
 The crop selection becomes the analysis ROI. The pixels are cropped only after Toning, so Lab and the preview overlays see the full frame. The Analysis Buffer excludes the outer X%, and a freehand region (`analysis_rect`) sets exactly what the meters read.
 
-A frame with no crop meters a **meter rect** (`process.meter_rect`, `resolve_meter_rect`): the rect Auto Crop would keep, but only when the film sits inside an opaque holder or on bare light, because a holder is denser than any film and would take the print's white point. `ImageProcessor` resolves it once ahead of both engines, frozen with `meter_detection_key` (the detection key plus the source's aspect). A new rect drops per-frame bounds measured without it. Roll Analysis reads the same rect.
+A frame with no crop meters a **meter rect** (`process.meter_rect`, `resolve_meter_rect`): the rect Auto Crop would keep, but only when the film sits inside an opaque holder or on bare light, because a holder is denser than any film and would take the print's white point. With no film box it is the frame less any side strip that is nearly all unlit (`_UNLIT_LEVEL` of the light bed over `_UNLIT_SHARE` of a row or column), a holder over one or two sides of a frame wider than the camera's view. `ImageProcessor` resolves it once ahead of both engines, frozen with `meter_detection_key` (the detection key, the source's aspect and `METER_DETECTION_VERSION`). A new rect drops per-frame bounds measured without it. Roll Analysis reads the same rect.
 
 ---
 

@@ -865,13 +865,69 @@ def meter_detection_key(geometry: GeometryConfig, shape: Tuple[int, ...]) -> str
     """autocrop_detection_key plus the source's aspect, since a half-frame split or a stitch puts
     another picture under the same geometry."""
     h, w = shape[:2]
-    return f"{autocrop_detection_key(geometry)}|{w / h:.2f}"
+    return f"{autocrop_detection_key(geometry)}|{w / h:.2f}|{METER_DETECTION_VERSION}"
+
+
+# Bumped when resolve_meter_rect finds another box on the same scan, so a frozen meter rect is found again.
+METER_DETECTION_VERSION = 2
+
+# A side the light never reached (a holder or mask over part of the frame) is left out of the meters when no
+# film box stands out. A row or column is unlit when nearly all of it is darker than this share of the light
+# bed: denser than a negative's own picture, which keeps several times that much light.
+_UNLIT_LEVEL = 0.002
+_UNLIT_SHARE = 0.9
+# The meter box also steps past the edge of the strip, which is soft and can lean, by this share of the side.
+_UNLIT_MARGIN = 0.01
 
 
 def resolve_meter_rect(img: ImageBuffer, geometry: GeometryConfig, preview_size: float) -> Optional[Tuple[float, float, float, float]]:
     """The picture box the meters read on a frame with no crop: the rect Auto Crop would keep, when the film
-    sits in an opaque holder or on bare light. None when the film fills the frame, which is metered whole."""
-    return resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True)
+    sits in an opaque holder or on bare light. With no film box, the frame less any unlit strips along its sides
+    (a holder covering one or two edges). None when the film fills the frame, which is metered whole."""
+    rect = resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True)
+    if rect is not None:
+        return rect
+    return _unlit_sides_rect(_detection_frame(img, geometry))
+
+
+def _unlit_sides_rect(img: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
+    """The frame inside the unlit strips along its sides, as a normalized rect; None when no side is unlit, or when
+    so much is that the rest is not a picture."""
+    h, w = img.shape[:2]
+    if h < 2 or w < 2:
+        return None
+    unlit = _detection_luma(img) < _UNLIT_LEVEL
+
+    def inside(share: np.ndarray) -> tuple[int, int]:
+        lit = np.flatnonzero(share < _UNLIT_SHARE)
+        if lit.size == 0:
+            return 0, 0
+        a, b = int(lit[0]), int(lit[-1]) + 1
+        pad = math.ceil(_UNLIT_MARGIN * share.size)
+        return (a + pad if a else 0), (b - pad if b < share.size else b)
+
+    x1, x2 = inside(unlit.mean(axis=0))
+    y1, y2 = inside(unlit.mean(axis=1))
+    if (x1, y1, x2, y2) == (0, 0, w, h):
+        return None
+    if x2 - x1 < w / 2 or y2 - y1 < h / 2:
+        return None
+    return (x1 / w, y1 / h, x2 / w, y2 / h)
+
+
+def _detection_frame(img: ImageBuffer, geometry: GeometryConfig) -> np.ndarray:
+    """The scan at AUTOCROP_DETECT_RES, framed in GeometryProcessor order (rot90 -> flips -> fine rotation ->
+    distortion -> keystone)."""
+    tmp, _ = _normalize_detection_input(img, AUTOCROP_DETECT_RES)
+    tmp = apply_geometry_orientation(tmp, geometry.rotation, geometry.flip_horizontal, geometry.flip_vertical)
+    tmp = np.ascontiguousarray(tmp.astype(np.float32, copy=False))
+    if geometry.fine_rotation != 0.0:
+        tmp = apply_fine_rotation(tmp, geometry.fine_rotation)
+    if geometry.distortion_k1 != 0.0:
+        tmp = apply_radial_distortion(tmp, geometry.distortion_k1)
+    # Detection must see the frame the render produces, or the rect is found on a
+    # straight rebate and applied to a keystoned one.
+    return apply_keystone(tmp, geometry.converge_v, geometry.converge_h)
 
 
 def resolve_autocrop_rect(
@@ -884,17 +940,7 @@ def resolve_autocrop_rect(
     the same at any resolution. Runs at AUTOCROP_DETECT_RES in GeometryProcessor order (rot90 -> flips -> fine
     rotation -> distortion -> keystone). Excludes Crop Offset, which get_manual_rect_coords adds per render; None when
     too small, or with `require_film_box` when no film box stands out from a holder or bed."""
-    tmp, _ = _normalize_detection_input(img, AUTOCROP_DETECT_RES)
-    tmp = apply_geometry_orientation(tmp, geometry.rotation, geometry.flip_horizontal, geometry.flip_vertical)
-    tmp = np.ascontiguousarray(tmp.astype(np.float32, copy=False))
-    if geometry.fine_rotation != 0.0:
-        tmp = apply_fine_rotation(tmp, geometry.fine_rotation)
-    if geometry.distortion_k1 != 0.0:
-        tmp = apply_radial_distortion(tmp, geometry.distortion_k1)
-    # Detection must see the frame the render produces, or the rect is found on a
-    # straight rebate and applied to a keystoned one.
-    tmp = apply_keystone(tmp, geometry.converge_v, geometry.converge_h)
-
+    tmp = _detection_frame(img, geometry)
     rh, rw = tmp.shape[:2]
     if rh < 2 or rw < 2:
         return None
