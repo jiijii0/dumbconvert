@@ -196,6 +196,10 @@ class ProcessConfig:
     # found on it (meter_rect, in that space). Framing then never moves the bounds; an
     # analysis_rect still meters the framed image.
     meter_as_loaded: bool = False
+    # Redscale, and any film whose one dye layer barely forms: each channel spans the widest channel's
+    # density range from its own film base. The thin layer's few tenths of density then print as a few
+    # tenths, not stretched to full scale with its grain (blue shadows on a redscale negative).
+    linked_range: bool = False
     # The clear film base picked on this frame with no roll open, as per-channel raw log10
     # transmittance; a roll's picked base (rolls.roll_film_base) wins inside that roll. Only the
     # preview's base readouts use it.

@@ -1102,12 +1102,22 @@ def resolve_bounds_detailed(process, analyze_fn) -> tuple[LogNegativeBounds, Log
     roll_color = process.use_color_average and process.is_locked_initialized
     locked = LogNegativeBounds(process.locked_floors, process.locked_ceils)
     if roll_luma and roll_color:
-        return locked, locked
+        return _linked(process, locked), locked
     base = LogNegativeBounds(process.local_floors, process.local_ceils) if process.is_local_initialized else analyze_fn()
     if process.manual_dmin is not None or process.manual_dmax is not None:
         base = LogNegativeBounds(process.manual_dmax or base.floors, process.manual_dmin or base.ceils)
     final = mix_luma_color_bounds(locked if roll_luma else base, locked if roll_color else base, process.locked_slope)
-    return final, base
+    return _linked(process, final), base
+
+
+def link_channel_ranges(bounds: LogNegativeBounds) -> LogNegativeBounds:
+    """Every channel keeps its ceil (the film base, which prints black) and takes the widest channel's range."""
+    span = max(float(c) - float(f) for f, c in zip(bounds.floors, bounds.ceils))
+    return LogNegativeBounds(tuple(float(c) - span for c in bounds.ceils), tuple(float(c) for c in bounds.ceils))
+
+
+def _linked(process, bounds: LogNegativeBounds) -> LogNegativeBounds:
+    return link_channel_ranges(bounds) if getattr(process, "linked_range", False) else bounds
 
 
 def luma_source_bounds(process, base: LogNegativeBounds) -> LogNegativeBounds:
@@ -1119,5 +1129,5 @@ def luma_source_bounds(process, base: LogNegativeBounds) -> LogNegativeBounds:
     color-average toggle (mix_luma_color_bounds already pins centre+range).
     """
     if process.use_luma_average and process.is_locked_initialized:
-        return LogNegativeBounds(process.locked_floors, process.locked_ceils)
-    return base
+        return _linked(process, LogNegativeBounds(process.locked_floors, process.locked_ceils))
+    return _linked(process, base)

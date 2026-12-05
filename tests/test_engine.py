@@ -598,3 +598,24 @@ class RefineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedscaleTest(unittest.TestCase):
+    """Redscale film's channels are stretched together, so its thin blue layer does not print as a blue cast."""
+
+    def test_redscale_stocks_link_their_channels(self):
+        for stock_id in ("film-harman-red-125", "film-lomography-redscale-xr"):
+            st = engine.Settings()
+            engine.settings_for_stock(st, engine.stock_by_id(stock_id))
+            self.assertTrue(st.linked_range, stock_id)
+            self.assertTrue(engine.to_config(st).process.linked_range, stock_id)
+
+    def test_other_film_and_no_film_do_not(self):
+        st = engine.Settings()
+        engine.settings_for_stock(st, engine.stock_by_id("film-harman-red-125"))
+        engine.settings_for_stock(st, engine.stock_by_id("film-gold-200"))
+        self.assertFalse(st.linked_range)
+        engine.settings_for_stock(st, engine.stock_by_id("film-harman-red-125"))
+        engine.settings_for_stock(st, None)
+        self.assertFalse(st.linked_range)
+        self.assertFalse(engine.to_config(st).process.linked_range)

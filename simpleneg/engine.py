@@ -144,6 +144,7 @@ class Settings:
     magenta: float = 1.0         # higher = more magenta (less green)
     yellow: float = 1.0          # higher = more yellow (less blue)
     grayscale: bool = False
+    linked_range: bool = False   # follows the film: redscale (settings_for_stock)
     # Retouch
     # Geometry
     rotation: int = 0            # quarter turns counter-clockwise
@@ -236,6 +237,7 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         "skin_protection": st.skin_protection,
         # White light mixes the dye layers; extra separation gives back what it loses. RGB light does not.
         "dye_separation": st.dye_separation if st.light != "rgb" else 1.0,
+        "linked_range": st.linked_range,
         # A camera under RGB light: no camera white balance in the decode (NegPy's scanning-setup rule)
         "linear_raw": scan_setup_values("camera", "narrowband" if st.light == "rgb" else "white")[0],
         "wb_cyan": CMY_SCALE * CMY_BALANCE[0] * (st.cyan - 1.0),
@@ -1470,12 +1472,19 @@ def settings_for_stock(st: Settings, stock: dict | None) -> None:
     uses its own dye-unmix matrix when NegPy has one. Look choices stay yours.
     """
     if stock is None:                       # film not set (or cleared): the generic colour conversion
-        st.grayscale, st.film = False, CrosstalkProfiles.DEFAULT_NAME
+        st.grayscale, st.film, st.linked_range = False, CrosstalkProfiles.DEFAULT_NAME, False
         return
     bw = stock.get("colorType") == "B&W Negative"
     st.grayscale = bw
+    st.linked_range = is_redscale(stock)
     if not bw:
         st.film = crosstalk_for_stock(stock)
+
+
+def is_redscale(stock: dict | None) -> bool:
+    """Redscale film is exposed through its base, so its blue-sensitive layer (the yellow dye) barely forms. Its
+    channels are stretched together (NegPy's linked_range): stretched apart, that layer's grain prints as blue."""
+    return bool(stock) and any("redscale" in (stock.get(k) or "").lower() for k in ("displayName", "stockName", "notes"))
 
 
 
