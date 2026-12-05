@@ -511,9 +511,12 @@ def load_linear(path: Path) -> np.ndarray:
 
     import rawpy
 
+    # in the camera's own channels, as NegPy decodes the scans: a colour matrix on data that is not
+    # white balanced clips green
     with rawpy.imread(str(path)) as raw:
         rgb = raw.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16,
-                              use_camera_wb=False, user_wb=[1, 1, 1, 1], half_size=True)
+                              use_camera_wb=False, user_wb=[1, 1, 1, 1], half_size=True,
+                              output_color=rawpy.ColorSpace.raw)
     return rgb.astype(np.float32) / 65535.0
 
 

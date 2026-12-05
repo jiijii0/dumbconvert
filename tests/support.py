@@ -130,6 +130,31 @@ def test_roll(frames: int = 4, name: str = "Test roll") -> Path:
     return folder
 
 
+# X-T5 DNG ColorMatrix1 (XYZ -> camera), as Fujifilm's Pixel Shift Combiner writes it
+_XT5_COLOR_MATRIX = (1.1809, -0.5358, -0.1141, -0.4248, 1.2164, 0.2343, -0.0514, 0.1097, 0.5848)
+
+
+def raw_flat_photo(path: Path, size=(600, 900), level=(0.40, 0.95, 0.62)) -> Path:
+    """A flat-field photo as a camera raw: a LinearRaw DNG of a white light panel, the same falloff
+    in every channel, its green near the white level as un-white-balanced camera data is."""
+    h, w = size
+    y, x = np.mgrid[0:h, 0:w]
+    r2 = ((y - h / 2) / (h / 2)) ** 2 + ((x - w / 2) / (w / 2)) ** 2
+    img = (1.0 - 0.15 * r2)[..., None] * np.array(level)
+    tags = [
+        (50706, "B", 4, (1, 4, 0, 0), True),                                  # DNGVersion
+        (50708, "s", 0, "Test Camera", True),                                 # UniqueCameraModel
+        (50721, 10, 9, [v for c in _XT5_COLOR_MATRIX for v in (round(c * 10000), 10000)], True),
+        (50778, "H", 1, 21, True),                                            # CalibrationIlluminant1 D65
+        (50728, 5, 3, (7347, 10000, 10000, 10000, 4624, 10000), True),        # AsShotNeutral
+        (50717, "I", 3, (65535,) * 3, True),                                  # WhiteLevel
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(path, (img * 65535).astype(np.uint16), photometric=34892, planarconfig="contig",
+                     subfiletype=0, extratags=tags, metadata=None)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Driving the window
 # ---------------------------------------------------------------------------
