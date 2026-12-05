@@ -1,7 +1,10 @@
+import io
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ContextManager, Optional, Tuple
 
+import imagecodecs
 import negpy_core
 import numpy as np
 import rawpy
@@ -375,6 +378,138 @@ def _peek_linear_dng_rgb(file_path: str) -> Optional[Tuple[np.ndarray, Optional[
     return data, wb_gains
 
 
+_LOSSLESS_JPEG = 7
+
+
+# The DNG tags LibRaw reads its colour from: camera, matrices, white balance, levels.
+_COLOUR_TAGS = (271, 272, 50706, 50707, 50708, 50713, 50714, 50717, 50721, 50722, 50723, 50724, 50727, 50728, 50729,
+                50734, 50778, 50779, 50964, 50965, 52529, 52530, 52531, 52532)
+
+
+def _libraw_colour(tif: "tifffile.TiffFile", page: Any) -> Optional[dict]:
+    """What LibRaw reads from a DNG's tags (camera matrix, white balance, levels), from a small
+    DNG that carries only those tags. rawpy decodes the whole file before it gives any of them,
+    and LibRaw takes a known camera's matrix from its own table, not from the file."""
+    from negpy.infrastructure.capture.raw_demosaic import _user_sat
+    from negpy.infrastructure.loaders.helpers import camera_wb_multipliers, camera_xyz_matrix
+
+    tags = {}
+    for source in (tif.pages[0], page):
+        for t in source.tags.values():
+            if t.code not in _COLOUR_TAGS:
+                continue
+            dtype, value = int(t.dtype), t.value
+            if dtype == 2:
+                value = value if isinstance(value, str) else bytes(value).decode("latin-1")
+                tags[t.code] = (t.code, dtype, 0, value, True)
+                continue
+            value = tuple(value) if isinstance(value, (bytes, tuple, list)) else (value,)
+            tags[t.code] = (t.code, dtype, len(value) // 2 if dtype in (5, 10) else len(value), value, True)
+    buffer = io.BytesIO()
+    tifffile.imwrite(buffer, np.zeros((32, 32, 3), np.uint16), photometric=_LINEAR_RAW, planarconfig="contig", extratags=list(tags.values()), subfiletype=0)
+    buffer.seek(0)
+    with rawpy.imread(buffer) as proxy:
+        return {
+            "black": [float(v) for v in proxy.black_level_per_channel[:3]],
+            "white": int(proxy.white_level),
+            "user_sat": _user_sat(proxy),
+            "camera_wb": camera_wb_multipliers(proxy),
+            "cam_xyz": camera_xyz_matrix(proxy),
+        }
+
+
+def tiled_linear_dng(file_path: str) -> Optional[dict]:
+    """A 3-sample LinearRaw DNG in lossless JPEG tiles (Fujifilm's Pixel Shift Combiner, and Lightroom
+    saving one) that decode_linear_dng_tiles decodes as LibRaw does, with LibRaw's colour for it
+    (_libraw_colour). None for any other file."""
+    if not _is_dng(file_path):
+        return None
+    try:
+        with tifffile.TiffFile(file_path) as tif:
+            page = _find_linearraw_page(tif, samples=3)
+            if page is None or not page.is_tiled or int(page.compression) != _LOSSLESS_JPEG or page.dtype != np.uint16:
+                return None
+            page0 = tif.pages[0]
+
+            def tag(name: str) -> Optional[Any]:
+                return page.tags.get(name) or page0.tags.get(name)
+
+            if any(tag(n) is not None for n in ("LinearizationTable", "BlackLevelDeltaH", "BlackLevelDeltaV")):
+                return None
+            height, width = int(page.shape[0]), int(page.shape[1])
+            repeat = _tag_floats(tag("BlackLevelRepeatDim"))
+            area = _tag_floats(tag("ActiveArea"))
+            analog = _tag_floats(tag("AnalogBalance"))
+            if (
+                (repeat and tuple(repeat[:2]) != (1.0, 1.0))
+                or (area and tuple(int(v) for v in area[:4]) != (0, 0, height, width))
+                or (analog and any(v != 1.0 for v in analog))
+            ):
+                return None
+            colour = _libraw_colour(tif, page)
+            # LibRaw scales by 65535 over the saturation level; at 65535 the scale is 1.
+            if colour is None or colour["white"] != 65535 or colour["user_sat"] not in (None, 65535):
+                return None
+            return {
+                "shape": (height, width),
+                "tile": (int(page.tilelength), int(page.tilewidth)),
+                "offsets": tuple(int(v) for v in page.dataoffsets),
+                "counts": tuple(int(v) for v in page.databytecounts),
+                **colour,
+            }
+    except Exception:
+        return None
+
+
+def decode_linear_dng_tiles(file_path: str, info: dict, gains: Any, half: bool) -> Optional[np.ndarray]:
+    """A `tiled_linear_dng` decoded as LibRaw's linear 16-bit postprocess at output_color=raw and Clip
+    highlights decodes it: floor(clip((sample - black) * gain)). LibRaw decodes the tiles on one
+    thread; here they decode in parallel, one row of tiles at a time. `half` averages each 2x2 block,
+    as half_size does on a Bayer raw. None if a tile is not as the tags say."""
+    height, width = info["shape"]
+    tile_h, tile_w = info["tile"]
+    across = -(-width // tile_w)
+    offsets, counts = info["offsets"], info["counts"]
+    if (half and tile_h % 2) or len(offsets) != across * -(-height // tile_h):
+        return None
+    out = np.empty(((height + 1) // 2, (width + 1) // 2, 3) if half else (height, width, 3), np.uint16)
+    black3 = np.asarray(info["black"], np.float32).reshape(1, 1, 3)
+    gain3 = np.asarray(gains, np.float32).reshape(1, 1, 3)
+    band = np.empty((tile_h, across * tile_w, 3), np.uint16)
+    try:
+        with open(file_path, "rb") as fh, ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+            for first in range(0, len(offsets), across):
+                blobs = []
+                for offset, count in zip(offsets[first : first + across], counts[first : first + across]):
+                    fh.seek(offset)
+                    blobs.append(fh.read(count))
+                for i, tile in enumerate(pool.map(imagecodecs.ljpeg_decode, blobs)):
+                    if tile.ndim != 3 or tile.shape[:2] != (tile_h, tile_w) or tile.shape[2] < 3:
+                        return None
+                    band[:, i * tile_w : (i + 1) * tile_w] = tile[:, :, :3]
+                y = (first // across) * tile_h
+                rows = min(tile_h, height - y)
+                values = band[:rows, :width].astype(np.float32)
+                values -= black3
+                values *= gain3
+                np.clip(values, 0.0, 65535.0, out=values)
+                np.floor(values, out=values)
+                if not half:
+                    out[y : y + rows] = values
+                    continue
+                if rows % 2 or width % 2:
+                    values = np.pad(values, ((0, rows % 2), (0, width % 2), (0, 0)), mode="edge")
+                quad = values[0::2, 0::2] + values[1::2, 0::2]
+                quad += values[0::2, 1::2]
+                quad += values[1::2, 1::2]
+                quad *= 0.25
+                out[y // 2 : y // 2 + quad.shape[0]] = np.rint(quad)
+    except Exception as e:
+        logger.warning(f"Linear DNG tile decode failed for {file_path}: {e}")
+        return None
+    return out
+
+
 def _peek_linearraw_4ch(file_path: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Inspect a DNG. If it carries 4 linear samples (RGB + IR), return (rgb, ir) as float32 [0,1].
 
@@ -525,7 +660,8 @@ class RawpyLoader(IImageLoader):
                 if should_cancel is not None and should_cancel():
                     raw.close()
                     raise InterruptedError("preview load cancelled")
-                raw.unpack()  # force now: postprocess() would hit the same error later
+                if tiled_linear_dng(file_path) is None:  # decode_linear_dng_tiles reads its pixels
+                    raw.unpack()  # force now: postprocess() would hit the same error later
                 if should_cancel is not None and should_cancel():
                     raw.close()
                     raise InterruptedError("preview load cancelled")

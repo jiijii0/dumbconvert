@@ -94,6 +94,7 @@ from negpy.kernel.image.logic import (
     working_oetf_decode,
 )
 from negpy.infrastructure.loaders.factory import loader_factory
+from negpy.infrastructure.loaders.rawpy_loader import decode_linear_dng_tiles, tiled_linear_dng
 from negpy.infrastructure.loaders.helpers import (
     NonStandardFileWrapper,
     camera_wb_multipliers,
@@ -325,6 +326,17 @@ def _camera_token(cam_xyz: Optional[list], camera_wb: Optional[list]) -> str:
         return ""
     rows = np.asarray(cam_xyz).tolist() if cam_xyz is not None else None
     return "|cam" + hashlib.md5(repr((rows, is_source_profile(cam_xyz), camera_wb)).encode()).hexdigest()[:12]
+
+
+def _linear_dng_gains(wb: Sequence[float], bright: float) -> Optional[list]:
+    """LibRaw's scale for each sample of a LinearRaw DNG: its white balance multiplier over the
+    smallest one (G2 taken as G when absent), times `bright`."""
+    wb = [float(v) for v in wb]
+    if len(wb) < 4 or wb[3] <= 0.0:
+        wb = wb[:3] + [wb[1]]
+    if min(wb) <= 0.0:
+        return None
+    return [v / min(wb) * float(bright) for v in wb[:3]]
 
 
 def _use_half_size_decode(raw: Any) -> bool:
@@ -1115,10 +1127,11 @@ class ImageProcessor:
         """
         ctx_mgr, metadata = loader_factory.get_loader(file_path, linear_raw=linear_raw, positive_decode=positive_decode, load_ir=load_ir)
         with ctx_mgr as raw:
-            algo = get_best_demosaic_algorithm(raw, demosaic)
+            # A tiled LinearRaw DNG gives LibRaw's values from its tags (decode_linear_dng_tiles).
+            tiled = tiled_linear_dng(file_path) if isinstance(raw, rawpy.RawPy) and highlight_mode == 0 else None
             # Read before postprocess: camera_whitebalance is sensor metadata, unaffected by it,
             # and highlight_reconstruction_bright_gain needs it ahead of the postprocess call.
-            camera_wb = camera_wb_multipliers(raw)
+            camera_wb = tiled["camera_wb"] if tiled is not None else camera_wb_multipliers(raw)
             if wb_override is not None:
                 # rawpy's user_wb is [R, G, B, G2]; camera_wb_multipliers only ever supplies
                 # [R, G, B], so pad with G2=G rather than pass rawpy a length it rejects.
@@ -1127,7 +1140,7 @@ class ImageProcessor:
                     user_wb.append(user_wb[1])
                 use_camera_wb_flag = False
                 wb_for_gain: Optional[Sequence[float]] = user_wb
-            elif decodes_camera_wb(raw, bake_camera_wb or not linear_raw):
+            elif (bake_camera_wb or not linear_raw) and camera_wb is not None if tiled is not None else decodes_camera_wb(raw, bake_camera_wb or not linear_raw):
                 user_wb = None
                 use_camera_wb_flag = True
                 wb_for_gain = camera_wb
@@ -1135,9 +1148,18 @@ class ImageProcessor:
                 user_wb = [1, 1, 1, 1]
                 use_camera_wb_flag = False
                 wb_for_gain = None
-            post_kw: Dict[str, Any] = {"half_size": True} if fast and _use_half_size_decode(raw) else {}
+            bright = highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode)
+            if tiled is not None:
+                gains = _linear_dng_gains(user_wb if user_wb is not None else camera_wb if use_camera_wb_flag else (1.0, 1.0, 1.0), bright)
+                rgb = decode_linear_dng_tiles(file_path, tiled, gains, fast) if gains is not None else None
+                if rgb is not None:
+                    metadata["cam_xyz"] = tiled["cam_xyz"]
+                    metadata["camera_wb"] = camera_wb
+                    return rgb, metadata
             # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
             user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
+            algo = get_best_demosaic_algorithm(raw, demosaic)  # reads the CFA, so LibRaw decodes the file here
+            post_kw: Dict[str, Any] = {"half_size": True} if fast and _use_half_size_decode(raw) else {}
             rgb = raw.postprocess(
                 gamma=(1, 1),
                 no_auto_bright=True,
@@ -1150,7 +1172,7 @@ class ImageProcessor:
                 demosaic_algorithm=algo,
                 user_flip=0,
                 highlight_mode=highlight_mode,
-                bright=highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode),
+                bright=bright,
                 **post_kw,
             )
             rgb = ensure_rgb(rgb)
