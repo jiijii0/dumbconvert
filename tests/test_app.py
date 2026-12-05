@@ -6,6 +6,7 @@ Each test names the bug report it guards against, so a change that brings one ba
 import sys
 import time
 import unittest
+from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
@@ -1656,6 +1657,229 @@ class SessionSaveTest(AppTestCase):
         self.assertIn("did not quit normally", asked[0])
         self.assertAlmostEqual(fresh.photos[0].settings.density, crashed_density)
         self.assertTrue(fresh.session_dirty(), "the work since the save is not saved yet")
+
+
+class CatalogPathTest(unittest.TestCase):
+    """How a catalog keeps a path: relative to its own folder, with the absolute path as a hint."""
+
+    def test_relative_with_forward_slashes_and_the_absolute_hint(self):
+        base = support.TMP / "drive" / "Film"
+        kept = app.portable_path(str(base / "Roll 7" / "frame 1.raf"), base)
+        self.assertEqual(kept["rel"], "Roll 7/frame 1.raf")
+        self.assertEqual(kept["abs"], str(base / "Roll 7" / "frame 1.raf"))
+
+    @unittest.skipUnless(sys.platform == "win32", "drive letters are Windows'")
+    def test_another_drive_keeps_only_the_absolute_path(self):
+        self.assertEqual(app.portable_path("D:\\Scans\\a.raf", Path("C:\\Catalogs")), {"abs": "D:\\Scans\\a.raf"})
+
+    def test_relative_first_then_the_hint_then_where_it_should_be(self):
+        import tempfile
+        base = Path(tempfile.mkdtemp(dir=support.TMP))
+        (base / "Roll").mkdir()
+        (base / "Roll" / "a.tif").write_bytes(b"")
+        elsewhere = Path(tempfile.mkdtemp(dir=support.TMP)) / "b.tif"
+        elsewhere.write_bytes(b"")
+        gone = "Z:\\nowhere\\a.tif" if sys.platform == "win32" else "/Volumes/Gone/a.tif"
+        self.assertEqual(app.local_path({"rel": "Roll/a.tif", "abs": gone}, base), (str(base / "Roll" / "a.tif"), True))
+        self.assertEqual(app.local_path({"rel": "Roll/b.tif", "abs": str(elsewhere)}, base), (str(elsewhere), True))
+        self.assertEqual(app.local_path({"rel": "Roll/c.tif", "abs": gone}, base), (str(base / "Roll" / "c.tif"), False))
+        self.assertEqual(app.local_path(str(elsewhere), base), (str(elsewhere), True))   # session.json: as it is
+
+    def test_relink_maps_the_folders_around_the_one_chosen(self):
+        import tempfile
+        new = Path(tempfile.mkdtemp(dir=support.TMP)) / "Archive" / "Film"
+        for roll in ("Roll 7", "Roll 8"):
+            (new / roll).mkdir(parents=True)
+            (new / roll / "1.raf").write_bytes(b"")
+        (new / "Roll 7" / "loose.raf").write_bytes(b"")
+        lost = ["E:\\Film\\Roll 7\\1.raf", "E:\\Film\\Roll 8\\1.raf", "E:\\Elsewhere\\loose.raf", "E:\\Film\\Roll 9\\1.raf"]
+        both = {lost[0]: new / "Roll 7" / "1.raf", lost[1]: new / "Roll 8" / "1.raf"}
+        found = app.relink_paths(lost, lost[0], new / "Roll 7", by_name=lost[:3])
+        self.assertEqual(found, {**both, lost[2]: new / "Roll 7" / "loose.raf"},
+                         "Roll 9's 1.raf is not Roll 7's; a loose frame of the roll is found by its name")
+        self.assertEqual(app.relink_paths(lost, lost[0], new / "Roll 7"), both)
+        self.assertEqual(app.relink_paths(lost, lost[0], new), both, "choosing the folder above the roll's")
+
+
+class CatalogTest(AppTestCase):
+    """Save Catalog As… keeps the session in a file beside the rolls, its paths relative to it, so the
+    whole folder can move (another drive letter, another computer) and still open. Scans that are not
+    found stay in the list as missing, are saved as they were, and Locate… finds them again."""
+
+    def setUp(self):
+        super().setUp()
+        import shutil
+        import tempfile
+        self.root = Path(tempfile.mkdtemp(prefix="catalog-", dir=support.TMP))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.forget()
+        self.addCleanup(self.forget)
+
+    def forget(self):
+        for name in ("session.json", "recovery.json"):
+            (support.TMP / name).unlink(missing_ok=True)
+        app.set_pref("catalog", "")
+        app.set_pref("recent_catalogs", "")
+
+    def drive(self, letter="E", rolls=("Kodak Gold 200 – Rolle 7",)) -> Path:
+        """A folder standing for an external drive: Film, with the rolls in it."""
+        import shutil
+        film = self.root / letter / "Film"
+        for r in rolls:
+            shutil.copytree(test_roll(2, name="Catalog roll"), film / r)
+        return film
+
+    def opened(self, film: Path):
+        win = window(1440, 900)
+        win.add_rolls(sorted(p for p in film.iterdir() if p.is_dir()))
+        idle(win)
+        return win
+
+    def edit(self, win, steps=3):
+        win.nudge("density", steps)
+        win._history_timer.stop()
+        win._commit_history()
+        return win.current.settings.density
+
+    def test_a_catalog_moves_with_its_rolls_to_another_drive(self):
+        import json
+        import shutil
+        film = self.drive()
+        win = self.opened(film)
+        density = self.edit(win)
+        cat = film / "Film.dumbconvert"
+        self.assertTrue(win.save_catalog(cat))
+        text = cat.read_text(encoding="utf-8")
+        data = json.loads(text)
+        self.assertEqual((data["format"], data["version"]), (app.CATALOG_FORMAT, app.CATALOG_VERSION))
+        self.assertEqual(data["groups"][0]["photos"][0]["path"]["rel"], "Kodak Gold 200 – Rolle 7/frame01.tif")
+        self.assertIn("Rolle 7", text, "not written as UTF-8 text")
+        self.assertIn("Film", win.windowTitle())
+        self.assertFalse(win.session_dirty())
+        density = self.edit(win, 2)                   # Cmd+S now saves into the catalog
+        self.assertTrue(win.session_dirty())
+        self.assertTrue(win.save_session())
+        self.assertFalse(win._session_path().exists(), "Cmd+S saved session.json with a catalog open")
+        self.assertFalse(win.session_dirty())
+        close(win)
+        moved = self.root / "F" / "Film"              # the drive comes back as F: (or /Volumes/Film)
+        moved.parent.mkdir()
+        shutil.move(str(film), str(moved))
+        fresh = window(1440, 900)
+        self.assertTrue(fresh.open_catalog(moved / "Film.dumbconvert"))
+        idle(fresh)
+        roll = moved / "Kodak Gold 200 – Rolle 7"
+        self.assertEqual([p.path for p in fresh.all_photos()], [roll / "frame01.tif", roll / "frame02.tif"])
+        self.assertFalse(any(p.missing for p in fresh.all_photos()))
+        self.assertTrue(all(p.ok for p in fresh.all_photos()))
+        self.assertAlmostEqual(fresh.photos[0].settings.density, density)
+        self.assertFalse(fresh.session_dirty(), "a catalog just opened counts as unsaved")
+        self.assertEqual(fresh._catalog, moved / "Film.dumbconvert")
+
+    def test_missing_scans_stay_listed_are_saved_and_are_found_again(self):
+        import json
+        import shutil
+        film = self.drive(rolls=("Roll 7", "Roll 8"))
+        win = self.opened(film)
+        self.edit(win)
+        cat = film / "Film.dumbconvert"
+        self.assertTrue(win.save_catalog(cat))
+        close(win)
+        archive = self.root / "G" / "Archive"         # the rolls moved without the catalog
+        archive.mkdir(parents=True)
+        for r in ("Roll 7", "Roll 8"):
+            shutil.move(str(film / r), str(archive / r))
+        fresh = window(1440, 900)
+        self.assertTrue(fresh.open_catalog(cat))
+        idle(fresh)
+        self.assertEqual(len(fresh.groups), 2, "a roll whose scans are gone vanished")
+        self.assertEqual(len(fresh.all_photos()), 4)
+        self.assertTrue(all(p.missing for p in fresh.all_photos()))
+        self.assertIn("2 missing", fresh.groups[0].label()[1])
+        self.assertIn("is missing", fresh.preview.text())
+        self.assertTrue(fresh.photos[0].item.text().startswith("Missing"))
+        self.assertTrue(fresh.save_session())         # saving keeps the missing frames
+        data = json.loads(cat.read_text(encoding="utf-8"))
+        self.assertEqual([len(g["photos"]) for g in data["groups"]], [2, 2])
+        self.assertEqual(fresh.locate_missing(fresh.photos[0], folder=archive), 4,
+                         "the other roll was not found beside the one located")
+        idle(fresh)
+        self.assertEqual({p.path.parent for p in fresh.all_photos()}, {archive / "Roll 7", archive / "Roll 8"})
+        self.assertTrue(all(p.ok and not p.missing for p in fresh.all_photos()))
+        self.assertNotIn("missing", fresh.groups[0].label()[1])
+        self.assertTrue(fresh.session_dirty(), "the new places are not saved yet")
+
+    def test_opening_asks_to_save_unsaved_rolls_first(self):
+        film = self.drive()
+        win = self.opened(film)
+        cat = film / "Film.dumbconvert"
+        self.assertTrue(win.save_catalog(cat))
+        other = window(1440, 900)
+        other.add_rolls([test_roll(2, name="Unsaved roll")])
+        idle(other)
+        asked = []
+        other._ask_save_first = lambda text, detail: asked.append(text) or "cancel"
+        self.assertFalse(other.open_catalog(cat))
+        self.assertEqual(asked, ["Save your session before opening Film?"])
+        self.assertEqual([g.name for g in other.groups], ["Unsaved roll"], "Cancel opened it anyway")
+        other._ask_save_first = lambda text, detail: "discard"
+        self.assertTrue(other.open_catalog(cat))
+        idle(other)
+        self.assertEqual([g.name for g in other.groups], ["Kodak Gold 200 – Rolle 7"])
+
+    def test_the_next_start_offers_the_catalog_and_a_crash_comes_back_into_it(self):
+        import json
+        from PySide6.QtGui import QFileOpenEvent
+        film = self.drive()
+        win = self.opened(film)
+        cat = film / "Film.dumbconvert"
+        self.assertTrue(win.save_catalog(cat))
+        asked = []
+        fresh = window(1440, 900)
+        fresh.offer_restore(ask=lambda text, detail: asked.append(text) or True)
+        idle(fresh)
+        self.assertEqual(asked, ["Open Film again?"])
+        self.assertEqual(fresh._catalog, cat)
+        density = self.edit(fresh)                    # then a crash: the recovery file knows the catalog
+        fresh._write_recovery()
+        data = json.loads(fresh._recovery_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["catalog"], str(cat))
+        data["pid"] = 0
+        fresh._recovery_path().write_text(json.dumps(data), encoding="utf-8")
+        again = window(1440, 900)
+        again.offer_restore(ask=lambda text, detail: True)
+        idle(again)
+        self.assertEqual(again._catalog, cat)
+        self.assertTrue(again.session_dirty(), "the work since the save is not saved yet")
+        self.assertTrue(again.save_session())
+        saved = json.loads(cat.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(saved["groups"][0]["photos"][0]["settings"]["density"], density)
+        last = window(1440, 900)                      # opened from the Finder (macOS)
+        self.assertTrue(app.CatalogOpener(last).eventFilter(support.qapp, QFileOpenEvent(str(cat))))
+        idle(last)
+        self.assertEqual(len(last.all_photos()), 2)
+
+    def test_an_old_session_json_still_restores_and_keeps_missing_frames(self):
+        import json
+        roll = self.drive()
+        frames = sorted((roll / "Kodak Gold 200 – Rolle 7").iterdir())
+        gone = str(roll / "Kodak Gold 200 – Rolle 7" / "frame09.tif")
+        old = {"groups": [{"kind": "roll", "name": "Old roll", "photos": [
+            {"path": str(frames[0]), "settings": {"density": 1.2}, "exif": {}},
+            {"path": gone, "settings": {}, "exif": {}}]}], "saved_at": "2026-01-01T10:00"}
+        (support.TMP / "session.json").write_text(json.dumps(old))     # as the app wrote it before catalogs
+        win = window(1440, 900)
+        win.offer_restore(ask=lambda text, detail: True)
+        idle(win)
+        self.assertEqual([str(p.path) for p in win.all_photos()], [str(frames[0]), gone])
+        self.assertEqual([p.missing for p in win.all_photos()], [False, True])
+        self.assertAlmostEqual(win.photos[0].settings.density, 1.2)
+        self.assertIsNone(win._catalog)
+        older = roll / "Older.dumbconvert"            # a catalog without a format key opens too
+        older.write_text(json.dumps(old), encoding="utf-8")
+        self.assertTrue(win.open_catalog(older))
+        idle(win)
+        self.assertEqual([p.missing for p in win.all_photos()], [False, True])
 
 
 class LightSettingTest(AppTestCase):

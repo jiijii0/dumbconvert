@@ -31,7 +31,8 @@
 - **Drop and go.** Drop a roll, pick its film, get good colour straight away.
 - **Film-true colour.** Each stock gets the colours it takes on photo paper, worked out from its data sheet.
 - **Decluttered.** Six faders, like a lab scanner. The rest stays folded away.
-- **No library.** No projects, no catalogue, no sidecar files. Open, convert, close.
+- **No library.** No projects, no catalogue, no sidecar files. Open, convert, close. (Want your work to travel
+  with the scans on an external drive? Save Catalog As… puts one small file beside them, if you ask.)
 - **Rolls match.** A roll is measured as one, so its frames share the same colour.
 - **Keyboard first.** Everything has a key, and every key can be changed.
 - **Film data in the file.** Stock, camera, lens, date and place go into the EXIF.

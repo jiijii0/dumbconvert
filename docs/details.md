@@ -179,11 +179,35 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 
 ## Saving a session
 
-There are no projects or sidecar files. The save icon in the tab bar (Cmd+S, Ctrl+S on Windows
-and Linux) keeps the open rolls and their adjustments inside the app; a dot beside it shows unsaved
-changes. Quitting with unsaved changes asks whether to save, and the next start offers the saved
+There are no projects or sidecar files unless you ask for one (a catalog, below). The save icon in
+the tab bar (Cmd+S, Ctrl+S on Windows and Linux) keeps the open rolls and their adjustments inside
+the app; a dot beside it shows unsaved changes. Quitting with unsaved changes asks whether to save, and the next start offers the saved
 session back. A crash loses nothing either: the work in progress is written to a small recovery
 file every few seconds, in the app's data folder, and offered back at the next start.
+
+**A catalog, if you want one.** To keep the session with the scans instead, for a drive you move
+between computers, choose Save Catalog As… (Cmd+Shift+S, or the small arrow beside the save icon)
+and save a `.dumbconvert` file next to your rolls, for instance `E:\Film\Film.dumbconvert` beside
+`E:\Film\Kodak Gold 200 - Roll 7\`. While it is open its name is in the window's title and the save
+icon saves into it. Open Catalog… (Cmd+O), Open Recent, dropping the file on the window, or opening
+it with the app (a double-click, once you have told your system to open `.dumbconvert` files with
+DumbConvert) brings it back; with unsaved rolls open, it asks to save them first. The next start
+offers the catalog you last worked in, and a crash's work comes back into its catalog.
+
+The catalog is a small JSON file (`"format": "dumbconvert-catalog"`, `"version": 1`). Each scan is
+kept relative to the catalog's folder, with forward slashes, plus its absolute path as a hint: the
+folder can move as a whole, to another drive letter (`F:\Film`) or a Mac (`/Volumes/Film`), and it
+opens with everything in place. When the relative path finds nothing the absolute one is tried (the
+catalog moved, the scans did not). A scan on another drive than the catalog has only its absolute
+path. Settings that are paths (the flat field) are written the same way.
+
+**Missing scans.** A frame whose scan is in neither place stays in its roll, marked Missing in the
+filmstrip, with the count on the roll's card; it keeps its adjustments and is saved with the rest,
+and is left out of exports, contact sheets and the roll's colour baseline until it is found.
+Right-click it (or the roll) › Locate… and show the folder it is in now: every missing frame that
+kept the same layout around it is found with it, the other frames of the roll and the rolls beside
+it (`E:\Film\Roll 7` found in `G:\Archive\Film\Roll 7` finds `E:\Film\Roll 8` in
+`G:\Archive\Film\Roll 8`). The saved session works the same way: its missing frames are kept too.
 
 The place search in the Exif tab sends the words you type to Photon (photon.komoot.io), a free
 search over OpenStreetMap. No key or account is used, and nothing else leaves your computer.

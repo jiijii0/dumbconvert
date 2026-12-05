@@ -85,6 +85,7 @@ class Photo:
     exif: dict = field(default_factory=dict)      # this frame's own EXIF values (else the roll's)
     exported: str = ""        # the settings it was last exported with (to know what would be lost on quit)
     levelled: float = 0.0     # the angle Auto crop straightened it by (taken back when Auto goes off)
+    missing: bool = False     # its scan was not found when a saved session or catalog opened (Locate…)
 
 
 @dataclass(eq=False)
@@ -120,11 +121,13 @@ class Group:
     def label(self) -> tuple[str, str]:
         """(title, subtitle) for its card in the left column."""
         n = len(self.photos)
+        lost = sum(ph.missing for ph in self.photos)
+        lost = f" ({lost} missing)" if lost else ""   # scans not found: said on the card, never dropped
         if self.kind == "frames":
-            return "Single frames", f"{n} frame{'s' if n != 1 else ''}"
+            return "Single frames", f"{n} frame{'s' if n != 1 else ''}{lost}"
         film = self.stock["displayName"] if self.stock else "No film stock" if self.no_stock else FILM_NEEDED
         state = "  ·  analysing…" if self.analyzing else ""
-        return self.name, f"{film}  ·  {n} frame{"s" if n != 1 else ""}{state}"
+        return self.name, f"{film}  ·  {n} frame{"s" if n != 1 else ""}{lost}{state}"
 
 
 FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colours and Lab print follow it
@@ -3227,6 +3230,160 @@ class ContactSheetDialog(QDialog):
         return opts, self.dest.text().strip(), self.reveal.isChecked()
 
 
+# ----- Catalogs: the session in a file of your own, beside the scans ---------------------------
+# Save Catalog As… writes what the save icon keeps (rolls, frames, adjustments) to a .dumbconvert
+# file you choose, for instance E:\Film\Film.dumbconvert beside E:\Film\Kodak Gold 200 - Roll 7\.
+# Every path in it is kept relative to the catalog's folder, so the folder can move as a whole: to
+# another drive letter, another computer, a Mac's /Volumes/Film. The absolute path is kept as well,
+# for when the relative one finds nothing (the catalog moved, the scans stayed where they were).
+CATALOG_SUFFIX = ".dumbconvert"
+CATALOG_FORMAT = "dumbconvert-catalog"
+CATALOG_VERSION = 1
+CATALOG_SETTINGS_PATHS = ("flat_field",)     # Settings fields that hold a path to a file
+CATALOG_GROUP_PATHS: tuple = ()              # roll fields that hold a path to a file
+PREF_DEFAULTS.update(catalog="", recent_catalogs="")   # the catalog last open, and the recent ones
+
+
+def portable_path(path: str, base: Path) -> dict:
+    """A path as a catalog in `base` keeps it: relative to the catalog's folder, with forward
+    slashes so a Mac reads it too, and the absolute path as a hint. On another drive than the
+    catalog (Windows) there is no relative path: only the absolute one."""
+    path = os.path.abspath(path)
+    try:
+        return {"rel": Path(os.path.relpath(path, base)).as_posix(), "abs": path}
+    except ValueError:
+        return {"abs": path}
+
+
+def local_path(value, base: Path) -> tuple[str, bool]:
+    """A path from a catalog in `base` -> (where it is on this computer, found?). The relative path
+    first, then the absolute hint. Found nowhere: where the relative path says it should be, which
+    is where Locate… starts. A plain string (session.json, a path setting) is taken as it is."""
+    if not isinstance(value, dict):
+        return value, bool(value) and Path(value).exists()
+    tries = [os.path.normpath(base / value["rel"])] if value.get("rel") else []
+    if value.get("abs"):
+        tries.append(os.path.normpath(value["abs"]))
+    for p in tries:
+        if Path(p).exists():
+            return p, True
+    return (tries[0] if tries else ""), False
+
+
+def catalog_paths(data: dict, fn) -> dict:
+    """A copy of a session with `fn` applied to every path in it: each scan, and the path-valued
+    settings (CATALOG_SETTINGS_PATHS of a frame, CATALOG_GROUP_PATHS of a roll)."""
+    import copy
+    data = copy.deepcopy(data)
+    for g in data.get("groups", []):
+        for k in CATALOG_GROUP_PATHS:
+            if g.get(k):
+                g[k] = fn(g[k])
+        for ph in g.get("photos", []):
+            if ph.get("path"):
+                ph["path"] = fn(ph["path"])
+            st = ph.get("settings") or {}
+            for k in CATALOG_SETTINGS_PATHS:
+                if st.get(k):
+                    st[k] = fn(st[k])
+    return data
+
+
+def read_catalog(path: Path) -> dict:
+    """A catalog (or a session.json) with its paths as they are on this computer. ValueError when
+    it is not one."""
+    import json
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except OSError as err:
+        raise ValueError(err.strerror or str(err)) from err
+    except ValueError as err:
+        raise ValueError("it is not a DumbConvert catalog (the file is damaged or of another kind)") from err
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list) \
+            or data.get("format", CATALOG_FORMAT) != CATALOG_FORMAT:
+        raise ValueError("it is not a DumbConvert catalog")
+    base = Path(os.path.abspath(path)).parent
+    return catalog_paths(data, lambda v: local_path(v, base)[0])
+
+
+def write_atomic(path: Path, text: str):
+    """Write the whole file or nothing: a temporary file beside it, then swapped in. A file another
+    program holds for a moment (OneDrive syncing it, a virus scanner) gets a few more tries."""
+    import time
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+def _parts(path) -> list[str]:
+    """A path's names, whichever system wrote it (E:\\Film\\Roll 7 read on a Mac, too)."""
+    import re
+    return [x for x in re.split(r"[\\/]+", str(path)) if x]
+
+
+def relink_paths(lost: list[str], anchor: str, folder: Path, by_name=()) -> dict[str, Path]:
+    """Missing scans -> where they are now, from one folder the person pointed at for `anchor`.
+    The anchor's old folder maps onto the one chosen; while the two end in the same names, their
+    parents map onto each other too (E:\\Film\\Roll 7 -> G:\\Archive\\Film\\Roll 7 also finds
+    E:\\Film\\Roll 8 in G:\\Archive\\Film). Choosing the folder above the roll's works as well.
+    Scans in `by_name` (the anchor's roll) that no folder maps are looked for by their name in the
+    folder chosen; others are not: "1.raf" of another roll is not this one's."""
+    a = _parts(anchor)
+    if not a:
+        return {}
+    folder = Path(folder)
+    if not (folder / a[-1]).is_file() and len(a) > 1 and (folder / a[-2] / a[-1]).is_file():
+        folder = folder / a[-2]
+    fold = lambda names: [x.casefold() for x in names]       # noqa: E731
+    pairs, old, new = [], a[:-1], folder
+    while old:
+        pairs.append((fold(old), new))
+        if len(old) < 2 or not new.name or fold([old[-1]]) != fold([new.name]):
+            break
+        old, new = old[:-1], new.parent
+    found = {}
+    for q in lost:
+        qp = _parts(q)
+        for o, n in pairs:
+            if len(qp) > len(o) and fold(qp[:len(o)]) == o and n.joinpath(*qp[len(o):]).is_file():
+                found[q] = n.joinpath(*qp[len(o):])
+                break
+        else:
+            if q in by_name and qp and (folder / qp[-1]).is_file():
+                found[q] = folder / qp[-1]
+    return found
+
+
+class CatalogOpener(QObject):
+    """A catalog opened with the app from the Finder (macOS sends it as an event, not on the
+    command line, which is how Windows hands over a double-clicked file)."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.FileOpen and e.file().lower().endswith(CATALOG_SUFFIX):
+            self._open(Path(e.file()))
+            return True
+        return False
+
+    def _open(self, path: Path):
+        if QApplication.activeModalWidget() is not None:     # the question at start first, then this
+            QTimer.singleShot(300, lambda: self._open(path))
+            return
+        self.win.open_catalog(path)
+
+
 class MainWindow(QMainWindow):
     TOOLTIPS = {
         "highlight_tone": "The bright parts: left brings back detail in skies and skin, right brightens them",
@@ -3352,6 +3509,7 @@ class MainWindow(QMainWindow):
         self._recovery_on = True                      # off while another running window owns the file
         self._recovery_text = ""
         self._saved_text = ""                         # the session as last saved by hand ("" = never)
+        self._catalog: Path | None = None             # the catalog file open (Save Catalog As…), if any
         self._recovery_timer = QTimer(interval=4000)
         self._recovery_timer.timeout.connect(self._write_recovery)
         self._stale_thumb: Photo | None = None    # frame whose filmstrip picture lags behind an edit
@@ -3396,7 +3554,8 @@ class MainWindow(QMainWindow):
                         (QKeySequence.Undo, self.undo), (QKeySequence.Redo, self.redo),
                         ("Ctrl+Shift+Z", self.redo), ("Ctrl+E", self.open_export), (QKeySequence.Save, self.save_session),
                         (QKeySequence.SelectAll, self.grid.selectAll), (Qt.Key_Escape, self.escape),
-                        ("Ctrl+Backspace", self.remove_selected_frames)]:
+                        ("Ctrl+Backspace", self.remove_selected_frames),
+                        ("Ctrl+Shift+S", self.save_catalog_as), (QKeySequence.Open, self.open_catalog)]:
             sc = QShortcut(QKeySequence(seq), self, activated=fn)
             sc.setProperty("aid", {self.escape: "escape", self.undo: "undo", self.redo: "redo"}.get(fn, ""))
             self._fixed_shortcuts.append(sc)
@@ -3743,6 +3902,13 @@ class MainWindow(QMainWindow):
         self.save_btn = SaveButton(self.save_session)
         self.save_btn.setMinimumHeight(0)
         self.save_btn.setFixedSize(38, 28)            # in the tab bar, after the Settings gear
+        self.save_btn.setContextMenuPolicy(Qt.CustomContextMenu)    # right-click: the catalog menu too
+        self.save_btn.customContextMenuRequested.connect(lambda _pos: self._save_menu())
+        self.save_more = IconButton(_icon_chevron_down, None, self._save_menu,
+                                    "Catalogs: save to a file of your own beside the scans, open one")
+        self.save_more.setMinimumHeight(0)
+        self.save_more.setFixedSize(16, 28)
+        self.save_more.scale = 0.7
         hdr_row = QHBoxLayout()
         hdr_row.addWidget(hdr)
         hdr_row.addStretch(1)
@@ -4061,6 +4227,10 @@ class MainWindow(QMainWindow):
         self.save_btn.setObjectName("tab")
         self.save_btn.rest_color = COLORS["text"]    # brighter than the tab names: it is an action
         plate_lay.addWidget(self.save_btn)
+        self.save_more.setParent(plate)
+        self.save_more.setObjectName("tab")
+        self.save_more.rest_color = COLORS["muted"]
+        plate_lay.addWidget(self.save_more)
         plate.setFixedWidth(280)                      # as wide as the rolls column under it
         tabs.addWidget(plate, 0, Qt.AlignVCenter)
         tabs.addSpacing(22)                           # the gaps of the columns below: the name sits over the photo
@@ -4628,6 +4798,10 @@ class MainWindow(QMainWindow):
         self.overlay.hide()
         self.set_tab(0)
         paths = [Path(u.toLocalFile()) for u in e.mimeData().urls()]
+        catalogs = [p for p in paths if p.suffix.lower() == CATALOG_SUFFIX]
+        if catalogs:                                  # a catalog dropped on the window opens it
+            self.open_catalog(catalogs[0])
+            return
         if self._overlay_side(e) == "roll":
             self.add_rolls(paths)
         else:
@@ -4772,6 +4946,9 @@ class MainWindow(QMainWindow):
         n = len(self.grid.selectedItems())
         m = QMenu(self)
         m.addAction("Export Selected…", lambda: self.open_export(selected_only=True))
+        here = self.photos[self.grid.row(self.grid.itemAt(pos))]
+        if here.missing:
+            m.addAction("Locate…", lambda: self.locate_missing(here))
         m.addSeparator()
         m.addAction(f"Remove {n} Frames from List" if n > 1 else "Remove Frame from List", self.remove_selected_frames)
         m.exec(self.grid.viewport().mapToGlobal(pos))
@@ -4780,6 +4957,11 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
+            m.addSeparator()
+        lost = [ph for ph in g.photos if ph.missing]
+        if lost:
+            m.addAction(f"Locate {len(lost)} Missing Frame{'s' if len(lost) != 1 else ''}…",
+                        lambda: self.locate_missing(lost[0]))
             m.addSeparator()
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
@@ -4912,9 +5094,12 @@ class MainWindow(QMainWindow):
             self.save_btn.set_dirty(self.session_dirty())
 
     def save_session(self) -> bool:
-        """Cmd+S / the save icon: this session, ready to restore at the next start."""
+        """Cmd+S / the save icon: this session, ready to restore at the next start (or, while a
+        catalog is open, into the catalog)."""
         import datetime
         import json
+        if self._catalog:
+            return self.save_catalog(self._catalog)
         self._commit_history()
         path = self._session_path()
         if not self.groups:
@@ -4928,12 +5113,11 @@ class MainWindow(QMainWindow):
         data["saved_at"] = datetime.datetime.now().isoformat(timespec="minutes")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data))
-            tmp.replace(path)                         # never a half-written file
+            write_atomic(path, json.dumps(data))      # never a half-written file
         except OSError as err:
             self.statusBar().showMessage(f"Could not save the session: {err}", 6000)
             return False
+        set_pref("catalog", "")                       # the next start offers this, not a catalog
         self._saved_text = self._session_text(data)
         n = len(self.all_photos())
         self.statusBar().showMessage(f"Session saved: {n} frame{'s' if n != 1 else ''}.", 3000)
@@ -4941,13 +5125,13 @@ class MainWindow(QMainWindow):
         return True
 
     def saved_session(self) -> dict | None:
-        """The session saved with the save icon, if its photos are still there."""
+        """The session saved with the save icon, if it has frames (scans not found come back as missing)."""
         import json
         try:
-            data = json.loads(self._session_path().read_text())
+            data = json.loads(self._session_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        photos = [ph for g in data.get("groups", []) for ph in g.get("photos", []) if Path(ph.get("path", "")).exists()]
+        photos = [ph for g in data.get("groups", []) for ph in g.get("photos", []) if ph.get("path")]
         return data if photos else None
 
     def offer_restore(self, ask=None):
@@ -4962,8 +5146,11 @@ class MainWindow(QMainWindow):
                    f"Restore the {n} frame{'s' if n != 1 else ''} you were working on, with their adjustments?"):
                 self.restore_session(crashed)
                 self._saved_text = self._session_text(saved) if saved else ""
+                self._resume_catalog(crashed)
                 self._update_saved_mark()
                 return
+        if self._offer_catalog(ask):              # the catalog saved last, rather than session.json
+            return
         if saved:
             n = sum(len(g.get("photos", [])) for g in saved.get("groups", []))
             rolls = len(saved.get("groups", []))
@@ -4996,13 +5183,14 @@ class MainWindow(QMainWindow):
             path.unlink(missing_ok=True)
             self._recovery_text = ""
             return
-        text = json.dumps(self._session())
+        data = self._session()
+        if self._catalog:                            # a crash brings the work back into its catalog
+            data["catalog"] = str(self._catalog)
+        text = json.dumps(data)
         if text != self._recovery_text:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(text)
-                tmp.replace(path)                    # never a half-written file
+                write_atomic(path, text)             # never a half-written file
                 self._recovery_text = text
             except OSError:
                 pass
@@ -5013,14 +5201,14 @@ class MainWindow(QMainWindow):
         import json
         path = self._recovery_path()
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         pid = int(data.get("pid") or 0)
         if pid and pid != os.getpid() and process_alive(pid):
             self._recovery_on = False                # that run is alive: the file is its, not ours
             return None
-        photos = [ph for g in data.get("groups", []) for ph in g.get("photos", []) if Path(ph.get("path", "")).exists()]
+        photos = [ph for g in data.get("groups", []) for ph in g.get("photos", []) if ph.get("path")]
         return data if photos else None
 
     def restore_session(self, data: dict):
@@ -5029,7 +5217,7 @@ class MainWindow(QMainWindow):
         fields_ = engine.Settings.__dataclass_fields__
         last = None
         for gd in data.get("groups", []):
-            entries = [ph for ph in gd.get("photos", []) if Path(ph.get("path", "")).exists()]
+            entries = [ph for ph in gd.get("photos", []) if ph.get("path")]   # missing scans too (Locate…)
             if not entries:
                 continue
             g = Group(kind=gd.get("kind", "frames"), name=gd.get("name", "Roll"))
@@ -5053,12 +5241,250 @@ class MainWindow(QMainWindow):
                     photo.history.append(photo.settings.copy())
                     photo.hindex = 1
                 g.photos.append(photo)
-                self.render_thumb(photo)
+                if photo.path.exists():
+                    self.render_thumb(photo)
+                else:
+                    self._mark_missing(photo)
             self._refresh_group_item(g)
             last = g
         if last:
             self.show_group(self.groups[0])
-            self.statusBar().showMessage("Restored what you were working on.", 5000)
+            self.statusBar().showMessage("Restored what you were working on." + self._missing_text(), 8000)
+
+    # ----- Catalogs (see CATALOG_FORMAT): Save Catalog As…, Open Catalog…, Locate… ------------------
+    # Without a catalog nothing changes: the save icon keeps the session in the app's own folder.
+    # With one open, the save icon (Cmd+S) saves into it, and its name is in the window's title.
+    def _recent_catalogs(self) -> list[str]:
+        import json
+        try:
+            recent = json.loads(pref("recent_catalogs") or "[]")
+        except ValueError:
+            recent = []
+        return [str(p) for p in recent if isinstance(p, str)]
+
+    def _remember_catalog(self, path: Path):
+        import json
+        path = str(path)
+        set_pref("catalog", path)                    # offered again at the next start
+        set_pref("recent_catalogs", json.dumps([path] + [p for p in self._recent_catalogs()
+                                                         if os.path.normcase(p) != os.path.normcase(path)][:7]))
+
+    def _update_catalog_title(self):
+        name = self._catalog.stem if self._catalog else ""
+        self.setWindowTitle(f"{name} — {APP_NAME}" if name else APP_NAME)
+        self.save_btn.setToolTip(f"Save to the catalog {self._catalog.name} ({keys.MOD}+S)" if self._catalog else
+                                 f"Save this session: your rolls and adjustments, ready next time ({keys.MOD}+S)")
+
+    def _save_menu(self):
+        """The small arrow beside the save icon (or a right-click on it)."""
+        m = QMenu(self)
+        m.addAction((f"Save to {self._catalog.name}" if self._catalog else "Save Session") + f"\t{keys.MOD}+S",
+                    self.save_session)
+        m.addAction(f"Save Catalog As…\t{keys.MOD}+Shift+S", self.save_catalog_as)
+        m.addSeparator()
+        m.addAction(f"Open Catalog…\t{keys.MOD}+O", self.open_catalog)
+        recent = [p for p in self._recent_catalogs() if Path(p).exists()]
+        if recent:
+            sub = m.addMenu("Open Recent")
+            for p in recent:
+                a = sub.addAction(Path(p).stem, lambda p=p: self.open_catalog(Path(p)))
+                a.setToolTip(p)
+            sub.setToolTipsVisible(True)
+        if self._catalog:
+            m.addSeparator()
+            m.addAction("Close Catalog", self.close_catalog)
+        m.exec(self.save_more.mapToGlobal(QPoint(0, self.save_more.height() + 4)))
+
+    def save_catalog_as(self) -> bool:
+        """Cmd+Shift+S: the session into a catalog file of your choosing, from then on saved with Cmd+S."""
+        if not self.groups:
+            self.statusBar().showMessage("Nothing open to save.", 3000)
+            return False
+        if self._catalog:
+            start = str(self._catalog)
+        else:                                         # beside the rolls: E:\Film\Film.dumbconvert
+            top = self.all_photos()[0].path.parent.parent if self.all_photos() else Path.home()
+            start = str(top / f"{top.name or 'Film'}{CATALOG_SUFFIX}")
+        path, _ = QFileDialog.getSaveFileName(self, "Save Catalog As", start, f"{APP_NAME} catalog (*{CATALOG_SUFFIX})")
+        if not path:
+            return False
+        path = Path(path)
+        if path.suffix.lower() != CATALOG_SUFFIX:
+            path = path.with_name(path.name + CATALOG_SUFFIX)
+        return self.save_catalog(path)
+
+    def save_catalog(self, path: Path) -> bool:
+        import datetime
+        import json
+        from . import __version__
+        self._commit_history()
+        if not self.groups:                           # never empties a catalog: there is nothing to put in it
+            self.statusBar().showMessage("Nothing open to save.", 3000)
+            return True
+        path = Path(os.path.abspath(path))
+        session = self._session()
+        session.pop("pid", None)
+        base = path.parent
+        data = {"format": CATALOG_FORMAT, "version": CATALOG_VERSION, "app": f"{APP_NAME} {__version__}",
+                "saved_at": datetime.datetime.now().isoformat(timespec="minutes")}
+        data.update(catalog_paths(session, lambda p: portable_path(p, base)))
+        try:
+            write_atomic(path, json.dumps(data, indent=1, ensure_ascii=False))
+        except (OSError, ValueError) as err:          # ValueError: a file name UTF-8 cannot write
+            self.statusBar().showMessage(f"Could not save the catalog {path.name}: "
+                                         f"{getattr(err, 'strerror', None) or err}", 8000)
+            return False
+        self._catalog = path
+        self._saved_text = self._session_text(session)
+        self._remember_catalog(path)
+        self._update_catalog_title()
+        n = len(self.all_photos())
+        self.statusBar().showMessage(f"Saved to {path.name}: {n} frame{'s' if n != 1 else ''}.", 3000)
+        self._update_saved_mark()
+        return True
+
+    def _ask_save_first(self, text: str, detail: str) -> str:
+        """Before the open rolls make way for others: "save", "discard" or "cancel"."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.NoIcon)
+        box.setText(text)
+        box.setInformativeText(detail)
+        save = box.addButton("Save", QMessageBox.AcceptRole)
+        discard = box.addButton("Don't Save", QMessageBox.DestructiveRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(save)
+        box.exec()
+        clicked = box.clickedButton()
+        return "save" if clicked is save else "discard" if clicked is discard else "cancel"
+
+    def _make_way(self, what: str) -> bool:
+        """Unsaved rolls are asked about (as when quitting), then taken out of the list. False: Cancel."""
+        self._commit_history()
+        if self.session_dirty():
+            answer = self._ask_save_first(f"Save your session before {what}?",
+                                          "Saving keeps your rolls and adjustments; the scans are never touched.")
+            if answer == "cancel" or (answer == "save" and not self.save_session()):
+                return False
+        for g in list(self.groups):
+            self.remove_group(g)
+        return True
+
+    def _warn(self, text: str, detail: str):
+        QMessageBox.warning(self, APP_NAME, f"{text}\n\n{detail}")
+
+    def open_catalog(self, path: Path | None = None) -> bool:
+        """Cmd+O, a recent catalog, a catalog dropped on the window or opened with the app."""
+        if path is None:
+            start = str(self._catalog.parent) if self._catalog else ""
+            path, _ = QFileDialog.getOpenFileName(self, "Open Catalog", start, f"{APP_NAME} catalog (*{CATALOG_SUFFIX})")
+            if not path:
+                return False
+        path = Path(os.path.abspath(path))
+        try:
+            data = read_catalog(path)
+        except ValueError as err:
+            self._warn(f"Could not open {path.name}", str(err))
+            return False
+        if not self._make_way(f"opening {path.stem}"):
+            return False
+        self._catalog = path
+        self.restore_session(data)
+        self._saved_text = self._session_text()
+        self._remember_catalog(path)
+        self._update_catalog_title()
+        self._update_saved_mark()
+        n = len(self.all_photos())
+        self.statusBar().showMessage(f"Opened {path.stem}: {n} frame{'s' if n != 1 else ''}." + self._missing_text(), 10000)
+        if int(data.get("version") or 1) > CATALOG_VERSION:
+            self.statusBar().showMessage(f"{path.name} was saved by a newer {APP_NAME}: what this one does not "
+                                         "know is left out, and saving would drop it.", 10000)
+        return True
+
+    def close_catalog(self) -> bool:
+        """Back to no catalog: the rolls close (asked to save first), the save icon saves the session again."""
+        if not self._make_way(f"closing {self._catalog.stem}" if self._catalog else "closing"):
+            return False
+        self._catalog = None
+        set_pref("catalog", "")
+        self._saved_text = ""
+        self._update_catalog_title()
+        self._update_saved_mark()
+        return True
+
+    def _offer_catalog(self, ask) -> bool:
+        """At start: the catalog saved or opened last, if it is there (else the saved session is offered)."""
+        last = pref("catalog")
+        if not last or not Path(last).is_file():
+            return False
+        if ask(f"Open {Path(last).stem} again?", f"The catalog you last worked in: {last}"):
+            return self.open_catalog(Path(last))
+        return True                                   # Start Fresh: not the older session.json either
+
+    def _resume_catalog(self, crashed: dict):
+        """After a crash's work came back: it belongs to the catalog it was in, saved with Cmd+S."""
+        path = crashed.get("catalog")
+        if not path or not Path(path).is_file():
+            return
+        self._catalog = Path(path)
+        try:
+            self._saved_text = self._session_text(read_catalog(self._catalog))
+        except ValueError:
+            self._saved_text = ""
+        self._update_catalog_title()
+
+    def _mark_missing(self, p: Photo):
+        p.missing = p.failed = True
+        p.note = ""                                   # nothing to check on a scan that is not there
+
+    def _missing_text(self) -> str:
+        lost = [ph for ph in self.all_photos() if ph.missing]
+        if not lost:
+            return ""
+        return (f" {len(lost)} frame{'s were' if len(lost) != 1 else ' was'} not found: "
+                "right-click the roll › Locate… to show where they are now.")
+
+    def locate_missing(self, anchor: Photo | None = None, folder: str | Path | None = None) -> int:
+        """Locate…: show the folder one missing scan is in now; every missing frame that kept the same
+        layout around it (its roll's folder, the rolls beside it) or its name is found with it."""
+        lost = [ph for ph in self.all_photos() if ph.missing]
+        if not lost:
+            self.statusBar().showMessage("No frame is missing.", 3000)
+            return 0
+        anchor = anchor if anchor in lost else lost[0]
+        if folder is None:
+            start = anchor.path.parent
+            while not start.exists() and start != start.parent:
+                start = start.parent
+            folder = QFileDialog.getExistingDirectory(self, f"Where is {anchor.path.name} now?",
+                                                      str(start) if start.exists() else "")
+            if not folder:
+                return 0
+        found = relink_paths([str(ph.path) for ph in lost], str(anchor.path), Path(folder),
+                             by_name={str(ph.path) for ph in lost if ph.group is anchor.group})
+        groups, back = set(), []
+        for ph in lost:
+            new = found.get(str(ph.path))
+            if new is None:
+                continue
+            back.append(ph)
+            ph.path, ph.missing, ph.failed, ph.ok, ph.note = Path(new), False, False, False, None
+            if ph.item is not None:
+                ph.item.setText("")
+                ph.item.setToolTip(ph.path.name)
+            if ph.group is not None:
+                ph.group.analyzed = False             # its roll is measured again with this frame
+                groups.add(ph.group)
+            self.render_thumb(ph)
+        for g in groups:
+            self._refresh_group_item(g)
+        if self.current in back:
+            self.update_nav()
+            self.request_preview()
+        left = len(lost) - len(found)
+        self.statusBar().showMessage(f"Found {len(found)} of {len(lost)} missing frame{'s' if len(lost) != 1 else ''}."
+                                     + (f" {left} still missing: Locate… again for those." if left else ""), 8000)
+        self._update_saved_mark()
+        return len(found)
 
     def _frame_edited(self, row: int) -> bool:
         """Was the frame in this row of the filmstrip adjusted by hand?"""
@@ -5149,6 +5575,9 @@ class MainWindow(QMainWindow):
             ph.item = QListWidgetItem()
             ph.item.setToolTip(ph.path.name)
             ph.item.setIcon(self._placeholder())
+            if ph.missing:                        # its name instead of a picture (see ThumbDelegate)
+                ph.item.setText("Missing: " + ph.path.name)
+                ph.item.setToolTip(f"Not found: {ph.path}\nRight-click › Locate… to find it")
             self.grid.addItem(ph.item)
             self.paint_thumb(ph)
         self.grid.blockSignals(False)
@@ -5376,6 +5805,8 @@ class MainWindow(QMainWindow):
         return QIcon(pix)
 
     def render_thumb(self, p: Photo):
+        if p.missing:                             # no scan to render until Locate… finds it
+            return
         if p in self._thumb_busy:                 # one at a time per frame: it renders again, newest settings
             self._thumb_again.add(p)
             return
@@ -6943,6 +7374,11 @@ class MainWindow(QMainWindow):
     def request_preview(self, draft: bool = False):
         if not self.current:
             return
+        if self.current.missing:
+            self.preview.set_image(None)
+            self.preview.setText(f"{self.current.path.name} is missing\n\nIt is not at {self.current.path}.\n"
+                                 "Right-click the frame › Locate… to show where it is now.")
+            return
         if not draft:
             self._ensure_auto_crop(self.current)
         if self.preview_busy:          # render the newest settings when this one ends
@@ -7763,8 +8199,14 @@ def main():
     app.setStyleSheet(make_style())
     win = MainWindow()
     win.show()
-    win.offer_restore()                              # a crash's work, else the saved session; else nothing to ask
+    app.installEventFilter(CatalogOpener(win))      # a catalog opened from the Finder
+    # A catalog on the command line: how Windows hands over a double-clicked .dumbconvert file
+    args = [Path(a) for a in sys.argv[1:]]
+    catalogs = [a for a in args if a.suffix.lower() == CATALOG_SUFFIX]
+    if not (catalogs and win.open_catalog(catalogs[0])):
+        win.offer_restore()                          # a crash's work, else the saved session; else nothing to ask
     win._recovery_timer.start()
-    if len(sys.argv) > 1:          # allow: python -m simpleneg file1.tif folder/ ...
-        win.add_rolls([Path(a) for a in sys.argv[1:]])
+    args = [a for a in args if a not in catalogs]
+    if args:                       # allow: python -m simpleneg file1.tif folder/ ...
+        win.add_rolls(args)
     sys.exit(app.exec())
