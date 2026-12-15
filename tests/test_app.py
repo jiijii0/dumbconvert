@@ -260,6 +260,29 @@ class CropTest(AppTestCase):
         self.assertFalse(st.auto_crop)
         self.assertIsNone(st.crop)
 
+    def test_a_picked_format_is_kept_even_close_to_the_auto_crop(self):
+        # Bug: with Auto crop on, picking 3:2 when the auto frame was already within a hair of 3:2
+        # and pressing Apply counted as "untouched": Auto stayed on and the 3:2 frame was dropped
+        win, st = self.auto_cropped()
+        pv = win.preview
+        win.toggle_crop()
+        idle(win)
+        x0, y0, x1, y1 = st.auto_rect
+        h = (x1 - x0) * pv._aspect / 1.5 * 1.002        # an auto crop 0.2 % off 3:2, as on a real scan
+        win.toggle_crop(apply=False)
+        idle(win)
+        st.auto_rect = (x0, y0, x1, y0 + h)
+        win.toggle_crop()
+        idle(win)
+        win.set_crop_format("3:2")
+        aspect = pv._aspect                             # the whole scan's, while cropping
+        win.toggle_crop(apply=True)
+        idle(win)
+        self.assertFalse(st.auto_crop, "the picked format left Auto crop on")
+        self.assertIsNotNone(st.crop, "the picked format was not saved")
+        cx0, cy0, cx1, cy1 = st.crop
+        self.assertAlmostEqual((cx1 - cx0) * aspect / (cy1 - cy0), 1.5, places=4)
+
     def test_formats_stay_inside_the_auto_crop(self):
         win, st = self.auto_cropped()
         win.toggle_crop()

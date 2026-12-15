@@ -8411,6 +8411,9 @@ class MainWindow(QMainWindow):
             return
         ratio = self.CROP_FORMATS[name]
         if ratio:
+            # a picked format is your crop, also within a hair of the auto crop: Apply saves it
+            # and turns Auto off, and an auto crop found later leaves it
+            self._crop_seed = None
             upright = self.preview.crop_is_portrait() if portrait is None else portrait
             ratio = 1 / ratio if upright else ratio
         self.preview.set_ratio(ratio)
