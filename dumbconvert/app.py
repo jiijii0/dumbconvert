@@ -7444,12 +7444,12 @@ class MainWindow(QMainWindow):
         self.pool.start(Job(lambda: engine.find_auto_crop(p.path, snap),
                             lambda r: self.signals.autocrop.emit(p, key, r)), URGENT)
 
-    def _auto_crop_rect(self, p: Photo) -> QRectF | None:
-        """The frame's auto crop as a crop-tool rectangle, when it is known for its framing now."""
+    def _auto_crop_rect(self, p: Photo, area: QRectF) -> QRectF | None:
+        """The frame's auto crop as a crop-tool rectangle (`area`: _straight_area), when it is known
+        for its framing now."""
         st = p.settings
         if st.auto_crop and not st.crop and st.auto_rect:
-            x0, y0, x1, y1 = st.auto_rect
-            return QRectF(x0, y0, x1 - x0, y1 - y0)
+            return self._to_tool(st.auto_rect, area)
         return None
 
     def on_auto_crop_found(self, p: Photo, key: str, result):
@@ -7478,7 +7478,7 @@ class MainWindow(QMainWindow):
         pv = self.preview
         if p is self.current and pv.crop_mode and self._crop_seed is not None and pv._grab is None \
                 and pv.crop == self._crop_seed:   # the crop tool opened before it was known: start from it
-            self._crop_seed = pv.crop = self._auto_crop_rect(p)
+            self._crop_seed = pv.crop = self._auto_crop_rect(p, self._straight_area(pv._aspect))
             pv.format_area = QRectF(pv.crop)
             pv.refresh()
 
@@ -8520,13 +8520,16 @@ class MainWindow(QMainWindow):
             self._crop_original = pv._aspect or None
             pv.crop_mode = True
             self._crop_room(True)
-            c = self.current.settings.crop
-            pv.crop = QRectF(c[0], c[1], c[2] - c[0], c[3] - c[1]) if c else QRectF(0, 0, 1, 1)
+            st = self.current.settings
+            c = st.crop
+            # the picture on screen is still the cropped one: its shape gives the whole frame's
+            area = self._straight_area(pv._aspect, c or (st.auto_rect if st.auto_crop else None))
+            pv.crop = self._to_tool(c, area) if c else QRectF(0, 0, 1, 1)
             # Auto crop on: start from where it put the frame, not from the whole scan with its border
             self._crop_seed = None
             pv.format_area = QRectF(0, 0, 1, 1)
             if not c and self.current.settings.auto_crop:
-                pv.crop = self._auto_crop_rect(self.current) or QRectF(0, 0, 1, 1)
+                pv.crop = self._auto_crop_rect(self.current, area) or QRectF(0, 0, 1, 1)
                 self._crop_seed = pv.format_area = QRectF(pv.crop)
                 self._ensure_auto_crop(self.current)
             for n, b in self.ratio_btns.items():
@@ -8564,7 +8567,7 @@ class MainWindow(QMainWindow):
             r = pv.crop
             whole = r is None or (r.left() < 0.002 and r.top() < 0.002 and r.right() > 0.998 and r.bottom() > 0.998)
             st = self.current.settings
-            st.crop = None if whole else (r.left(), r.top(), r.right(), r.bottom())
+            st.crop = None if whole else self._from_tool(r, self._straight_area(pv._aspect))
             # the crop is now what you set here, "Whole Frame" included: Auto is off
             if whole and st.auto_crop:
                 self._drop_levelling(self.current)       # the whole frame, as it was scanned
@@ -8575,6 +8578,35 @@ class MainWindow(QMainWindow):
             return
         self._cut_to_frame(whole_view)
         self.request_preview()
+
+    def _straight_area(self, shown: float | None, cut: tuple | None = None) -> QRectF:
+        """Where the crop tool's picture lies in the whole frame that crops are saved in: a straightened
+        frame is shown without its empty corners (engine.straightened_area). `shown`: width / height of
+        the picture on screen, which is cut to the saved rect `cut`, or with None is the tool's whole picture."""
+        angle = self.current.settings.fine_rotation if self.current else 0.0
+        if abs(angle) <= 0.01 or not shown:
+            return QRectF(0, 0, 1, 1)
+        if cut:
+            aspect = shown * (cut[3] - cut[1]) / max(cut[2] - cut[0], 1e-6)
+        else:
+            aspect = engine.straightened_aspect(round(angle, 6), round(shown, 6))
+        x0, y0, x1, y1 = engine.straightened_area(angle, aspect)
+        return QRectF(QPointF(x0, y0), QPointF(x1, y1))
+
+    @staticmethod
+    def _to_tool(r: tuple, area: QRectF) -> QRectF:
+        """A saved rect (0..1 of the whole frame) in the crop tool's 0..1."""
+        x0 = min(max((r[0] - area.left()) / area.width(), 0.0), 1.0)
+        y0 = min(max((r[1] - area.top()) / area.height(), 0.0), 1.0)
+        x1 = min(max((r[2] - area.left()) / area.width(), 0.0), 1.0)
+        y1 = min(max((r[3] - area.top()) / area.height(), 0.0), 1.0)
+        return QRectF(QPointF(x0, y0), QPointF(x1, y1))
+
+    @staticmethod
+    def _from_tool(c: QRectF, area: QRectF) -> tuple:
+        """The crop tool's frame as a saved rect, in 0..1 of the whole frame."""
+        return (area.left() + c.left() * area.width(), area.top() + c.top() * area.height(),
+                area.left() + c.right() * area.width(), area.top() + c.bottom() * area.height())
 
     def _place_in_frame(self, crop: QRectF | None):
         """Opening the crop tool: the cropped picture on screen, drawn where it lies in the whole scan, so
@@ -8598,7 +8630,9 @@ class MainWindow(QMainWindow):
         if whole is None or not self.current:
             return
         st = self.current.settings
-        r = st.crop or (st.auto_rect if st.auto_crop else None) or (0.0, 0.0, 1.0, 1.0)
+        r = st.crop or (st.auto_rect if st.auto_crop else None)
+        area = self._straight_area(whole.width() / max(whole.height(), 1))
+        r = self._to_tool(r, area).getCoords() if r else (0.0, 0.0, 1.0, 1.0)
         box = QRect(round(r[0] * whole.width()), round(r[1] * whole.height()),
                     round((r[2] - r[0]) * whole.width()), round((r[3] - r[1]) * whole.height()))
         if box.width() > 4 and box.height() > 4:

@@ -260,6 +260,40 @@ class CropTest(AppTestCase):
         self.assertFalse(st.auto_crop)
         self.assertIsNone(st.crop)
 
+    def test_a_crop_on_a_straightened_frame_renders_what_was_drawn(self):
+        # Bug: the crop tool shows a straightened frame without its empty corners, but the crop was
+        # saved as if drawn on the whole frame: the render showed more than the frame drawn
+        from PIL import Image
+
+        from dumbconvert import engine
+        win = self.open_frame()
+        win.straighten.set_value(2.0)
+        win.on_straighten_slider()
+        win._straighten_timer.stop()
+        win._straighten_released()
+        idle(win)
+        st = win.current.settings
+        win.toggle_crop()
+        idle(win)
+        pv = win.preview
+        win.set_crop_format("Free")
+        pv.crop = QRectF(0.2, 0.25, 0.5, 0.5)
+        shown = engine.preview(win.current.path, st, 1200, uncropped=True)   # the crop tool's picture
+        win.toggle_crop(apply=True)
+        idle(win)
+        h, w = shown.shape[:2]
+        drawn = shown[round(0.25 * h):round(0.75 * h), round(0.2 * w):round(0.7 * w)].astype(float)
+        out = engine.preview(win.current.path, st, 1200)
+        self.assertAlmostEqual(out.shape[1] / out.shape[0], drawn.shape[1] / drawn.shape[0], delta=0.01)
+        out = np.asarray(Image.fromarray(out).resize((drawn.shape[1], drawn.shape[0]))).astype(float)
+        self.assertLess(np.abs(out - drawn).mean(), 2.0, "the render is not the frame that was drawn")
+        win.toggle_crop()                               # opened again: the same frame
+        idle(win)
+        for a, b in zip(pv.crop.getCoords(), (0.2, 0.25, 0.7, 0.75)):
+            self.assertAlmostEqual(a, b, places=3)
+        win.toggle_crop(apply=False)
+        idle(win)
+
     def test_formats_stay_inside_the_auto_crop(self):
         win, st = self.auto_cropped()
         win.toggle_crop()

@@ -1528,6 +1528,32 @@ def uv_grid(path: Path, st: Settings, long_edge: int = 900) -> np.ndarray:
 _aspects: dict = {}
 
 
+def straightened_area(fine_rotation: float, aspect: float) -> tuple:
+    """The part of a straightened frame with no empty corners, as (x0, y0, x1, y1) in 0..1 of the
+    frame (`aspect`: its width / height). An uncropped render shows only this part (crop_to_valid),
+    while `Settings.crop` and `auto_rect` are in 0..1 of the whole frame."""
+    if abs(fine_rotation) <= 0.01:                # to_config's crop_to_valid threshold
+        return (0.0, 0.0, 1.0, 1.0)
+    from negpy.features.geometry.logic import compute_geometry_crop_rect
+    return compute_geometry_crop_rect(float(fine_rotation), 0.0, 0.0, aspect * 1000.0, 1000.0)
+
+
+@functools.lru_cache(maxsize=64)
+def straightened_aspect(fine_rotation: float, shown_aspect: float) -> float:
+    """Width / height of the whole straightened frame whose straightened_area has `shown_aspect`."""
+    if abs(fine_rotation) <= 0.01:
+        return shown_aspect
+    lo, hi = shown_aspect / 4.0, shown_aspect * 4.0
+    for _ in range(50):
+        mid = (lo * hi) ** 0.5
+        x0, y0, x1, y1 = straightened_area(fine_rotation, mid)
+        if mid * (x1 - x0) / (y1 - y0) < shown_aspect:
+            lo = mid
+        else:
+            hi = mid
+    return (lo * hi) ** 0.5
+
+
 def source_aspect(path: Path) -> float | None:
     """Width / height of the raw scan as NegPy decodes it, known once uv_grid has mapped it."""
     return _aspects.get(path)
