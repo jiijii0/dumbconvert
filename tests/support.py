@@ -39,6 +39,7 @@ for _module in (app, keys, exif_panel):
     _module.settings = _isolated_settings
 app.MainWindow._recovery_path = staticmethod(lambda: TMP / "recovery.json")
 
+app.srgb_windows()                     # as main() does, before the QApplication
 qapp = QApplication.instance() or QApplication([])
 qapp.setStyleSheet(app.make_style())
 

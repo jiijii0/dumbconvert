@@ -2883,5 +2883,15 @@ class LogTest(unittest.TestCase):
         self.assertIn(app.APP_NAME, text)
 
 
+class ColourSpaceTest(AppTestCase):
+    def test_the_window_says_its_pixels_are_srgb(self):
+        # Bug: the preview looked more saturated than the exported file. The renders are sRGB, but the
+        # window did not say so, and macOS took them as Display P3. The export (tagged sRGB) was right.
+        from PySide6.QtGui import QColorSpace
+
+        win = self.open_frame()
+        self.assertEqual(win.windowHandle().requestedFormat().colorSpace(), QColorSpace(QColorSpace.SRgb))
+
+
 if __name__ == "__main__":
     unittest.main()

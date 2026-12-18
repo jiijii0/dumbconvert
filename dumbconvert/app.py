@@ -9612,6 +9612,18 @@ def _log_without_console():
     sys.stderr = sys.stderr or f
 
 
+def srgb_windows():
+    """Say that every window's pixels are sRGB, as the renders are (and as an export is tagged). Call
+    before the QApplication is made. Without it macOS takes the numbers as the screen's own colour space
+    (Display P3 on recent Macs), which stretches every colour: the preview looked more saturated than
+    the exported file. With it macOS converts sRGB to the screen, like Preview does for an export."""
+    from PySide6.QtGui import QColorSpace, QSurfaceFormat
+
+    fmt = QSurfaceFormat.defaultFormat()
+    fmt.setColorSpace(QColorSpace(QColorSpace.SRgb))
+    QSurfaceFormat.setDefaultFormat(fmt)
+
+
 def main():
     import os
     if os.environ.get("DUMBCONVERT_SELFTEST") and len(sys.argv) > 1:
@@ -9626,6 +9638,7 @@ def main():
             os.execv(sys.executable, [sys.executable, "-m", "dumbconvert", *sys.argv[1:]])
         except OSError:
             pass                          # could not restart: carry on as before
+    srgb_windows()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     _log_without_console()
