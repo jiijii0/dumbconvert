@@ -3037,20 +3037,31 @@ class GPUEngine:
         analysis_roi = (int(y1 * a_scale), int(y2 * a_scale), int(x1 * a_scale), int(x2 * a_scale))
         analysis_shape = (int(ah * a_scale), int(aw * a_scale))
         # Freehand analysis_rect wins over the crop ROI + centered buffer here too.
-        meter_rect = None if crops_frame(settings.geometry) else settings.process.meter_rect
-        meter_roi, meter_buffer = resolve_analysis_region(
-            analysis_shape,
-            None if meter_rect is not None else analysis_roi,
-            settings.process.analysis_buffer,
-            settings.process.analysis_rect,
-            meter_rect,
-        )
+        # meter_as_loaded reads the scan before geometry, inside its meter rect, as _build_analysis_source does.
+        as_loaded = settings.process.meter_as_loaded and settings.process.analysis_rect is None
+        if as_loaded:
+            meter_source = img
+            meter_roi = None
+            if settings.process.meter_rect is not None:
+                s_scale = min(1.0, APP_CONFIG.preview_render_size / max(h, w))
+                meter_roi = _rect_roi((int(h * s_scale), int(w * s_scale)), settings.process.meter_rect)
+            meter_buffer = settings.process.analysis_buffer
+        else:
+            meter_source = img_rot
+            meter_rect = None if crops_frame(settings.geometry) else settings.process.meter_rect
+            meter_roi, meter_buffer = resolve_analysis_region(
+                analysis_shape,
+                None if meter_rect is not None else analysis_roi,
+                settings.process.analysis_buffer,
+                settings.process.analysis_rect,
+                meter_rect,
+            )
         analysis_small: Optional[np.ndarray] = None
 
         def _analysis_img() -> np.ndarray:
             nonlocal analysis_small
             if analysis_small is None:
-                analysis_small = _downsample_for_analysis(img_rot, APP_CONFIG.preview_render_size)
+                analysis_small = _downsample_for_analysis(np.ascontiguousarray(meter_source), APP_CONFIG.preview_render_size)
             return analysis_small
 
         # Unmixed like the non-tiled path, lazily: skipped when bounds are locked and no

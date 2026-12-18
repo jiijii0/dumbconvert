@@ -150,6 +150,32 @@ class TestGPUEngine(unittest.TestCase):
         diff = float(np.abs(res_tiled - res_direct).max())
         self.assertLess(diff, 0.05, "Tiled export ignored Separation (crosstalk) when metering global bounds")
 
+    def test_gpu_tiled_meters_the_scan_as_loaded(self):
+        """meter_as_loaded meters the whole scan before geometry, tiled or not: a crop and a turn only frame it."""
+        from dataclasses import replace
+
+        from negpy.features.process.models import ProcessMode
+
+        h, w = 160, 2200  # spans the TILE_SIZE=2048 boundary
+        rng = np.random.default_rng(3)
+        img = rng.random((h, w, 3), dtype=np.float32) * 0.1 + 0.2
+        img[:, w // 2 :] += np.array((0.5, 0.3, 0.1), dtype=np.float32)  # the crop holds only this half
+
+        base = WorkspaceConfig()
+        for meter_rect in (None, (0.0, 0.0, 0.8, 1.0)):
+            settings = replace(
+                base,
+                process=replace(base.process, process_mode=ProcessMode.C41, meter_as_loaded=True, meter_rect=meter_rect),
+                geometry=replace(base.geometry, rotation=1, crop_rect=(0.1, 0.6, 0.9, 0.95)),
+                export=replace(base.export, export_resolution_mode="original"),
+            )
+            res_tiled, _ = self.engine._process_tiled(img, settings, scale_factor=1.0)
+            tex, _ = self.engine.process_to_texture(img, settings, scale_factor=1.0, apply_layout=False)
+            res_direct = self.engine._readback_downsampled(tex)
+
+            self.assertEqual(res_tiled.shape, res_direct.shape)
+            self.assertLess(float(np.abs(res_tiled - res_direct).max()), 0.01, f"meter_rect={meter_rect}")
+
     def test_gpu_tiled_global_meter_stays_lazy_when_unused(self):
         """Locked bounds + no auto refs/anchor/textural: the meter buffer must not build."""
         from negpy.features.process.models import ProcessMode
